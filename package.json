@@ -1,0 +1,37 @@
+{
+  "name": "paseo-channel",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Connect messaging bots to Paseo agents and workspaces.",
+  "files": [
+    "paseo-plugin.json",
+    "index.client.tsx",
+    "index.server.ts",
+    "client/",
+    "server/",
+    "shared/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-transform-types --test 'tests/**/*.test.ts'"
+  },
+  "dependencies": {
+    "@getpaseo/client": "0.19.3",
+    "@larksuiteoapi/node-sdk": "^1.77.0",
+    "discord.js": "^14",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.19.3",
+    "@playwright/test": "^1.65.2",
+    "@types/node": "^24",
+    "@types/react": "~19.2.0",
+    "@types/react-dom": "19.1",
+    "esbuild": "^0.28.2",
+    "react": "19.1.0",
+    "react-dom": "^19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3"
+  }
+}

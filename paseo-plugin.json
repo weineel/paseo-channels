@@ -1,0 +1,16 @@
+{
+  "id": "paseo-channel",
+  "name": "Paseo Channel",
+  "description": "通过飞书、钉钉、Discord 和 Telegram 连接 Paseo 聊天",
+  "requirements": {
+    "paseo": ">=0.19.3"
+  },
+  "build": [
+    [
+      "npm",
+      "ci",
+      "--omit=dev",
+      "--ignore-scripts"
+    ]
+  ]
+}

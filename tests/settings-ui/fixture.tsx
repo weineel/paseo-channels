@@ -1,0 +1,69 @@
+import { createRoot } from 'react-dom/client';
+import { PluginRpcProvider } from '../../node_modules/@getpaseo/plugin/dist/client/rpc-context.js';
+import type { PluginSurfaceProps } from '@getpaseo/plugin/client';
+import { ChannelSettings } from '../../client/settings.tsx';
+import { connection, type Catalog, type PublicConnection } from '../../shared/model.ts';
+import { saveRpc, removeRpc } from '../../shared/rpc.ts';
+
+const rows = new Map<string, PublicConnection>();
+const catalog: Catalog = {
+  agents: [{ id: 'a', name: '发布聊天', workspace: '研发', summary: 'Codex / O4' }],
+  projects: [
+    { id: 'p', name: '研发项目', git: true },
+    { id: 'd', name: '目录项目', git: false },
+  ],
+  workspaces: [{ id: 'w', name: '研发工作区' }],
+  providers: [{ id: 'codex', name: 'Codex' }],
+  profiles: [{ id: 'qa', name: '测试助手', summary: 'Codex / Quick / Default' }],
+};
+let revision = 0;
+async function invoke(method: string, input: unknown) {
+  switch (method) {
+    case 'paseo.catalog':
+      return catalog;
+    case 'paseo.options':
+      return {
+        models: [{ id: 'm', name: '模型一', thinking: [{ id: 'high', name: '高' }] }],
+        modes: [{ id: 'ro', name: '只读' }],
+      };
+    case 'paseo.branches':
+      return ['main', 'release'];
+    case 'connections.discoveries':
+      return [{ chatId: 'oc_test', senderId: 'ou_test', name: '测试群' }];
+    case 'connections.list':
+      return [...rows.values()];
+    case 'connections.save': {
+      const command = saveRpc.input.parse(input);
+      const item = connection.parse(command.connection),
+        prior = rows.get(item.id);
+      if (command.expectedRevision !== (prior?.revision ?? null)) throw new Error('连接已更新');
+      rows.set(item.id, {
+        ...item,
+        revision: String(++revision),
+        owner: null,
+        hasCredentials: !!command.credentials || !!prior?.hasCredentials,
+        status: item.enabled ? 'online' : 'disabled',
+      });
+      return {};
+    }
+    case 'connections.pair':
+      return { code: '12345678', expiresAt: Date.now() + 60_000 };
+    case 'connections.remove': {
+      const command = removeRpc.input.parse(input);
+      rows.delete(command.id);
+      return {};
+    }
+    default:
+      throw new Error('Unknown method');
+  }
+}
+createRoot(document.querySelector('#root')!).render(
+  <PluginRpcProvider
+    invoke={invoke}
+    subscribe={() => {
+      throw new Error('unused');
+    }}
+  >
+    <ChannelSettings {...({ host: { id: 'host' } } as PluginSurfaceProps)} />
+  </PluginRpcProvider>,
+);

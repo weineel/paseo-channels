@@ -1,0 +1,25 @@
+# Paseo Channel
+
+通过飞书、钉钉、Discord 和 Telegram 与 Paseo agent 对话。每个机器人有独立的连接、授权成员和消息去向。可以接续已有聊天、在指定工作区为每个会话创建 agent，或在项目下自动创建专属工作区。
+
+## 本地安装
+
+在运行 Paseo daemon 的机器上，进入本项目目录或已解包的插件目录。需要 Paseo 0.19.3 或更新版本，并已在该宿主启用插件。
+
+```sh
+npm ci --omit=dev --ignore-scripts
+paseo plugin install "$PWD"
+paseo plugin ls paseo-channel
+```
+
+最后一条命令应显示 `running`。目录源会从这个路径加载插件，请保留安装目录。修改本地源码后，运行 `paseo plugin reload paseo-channel`。
+
+## 配置飞书
+
+1. 打开 **Settings → Plugins → Paseo Channel**。首次使用时，在该设备上选择 **Allow on this device**。
+2. 点击 **新建连接**，选择 **飞书**，填写连接名称并选择消息去向。把测试应用的 App ID 和 App Secret 填入插件设置页，启用并保存。凭据由 daemon 保存，重新打开表单只显示凭据状态。
+3. 在飞书自建应用中启用机器人能力，并申请 `im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly` 和 `im:message:send_as_bot`。长连接在线后，在开发者后台保存「使用长连接接收事件」，添加「接收消息 v2.0」事件 `im.message.receive_v1` 并发布版本。[飞书长连接文档](https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-)
+4. 在插件设置页为该连接生成配对码，使用自己的飞书账号私聊机器人发送配对码，然后发一条文字测试。群聊需先把机器人加入指定测试群，在插件设置页启用该群和获准成员，再在群内 @ 对应机器人。
+5. 接入第二个机器人时新建另一份连接，单独录入凭据和配对。话题内的提示和答复会发回原话题。在工作区或项目模式下可开启「每个话题独立会话」。
+
+源码仓库提供 `./scripts/save-feishu-test-config.command`，用于联调前在**本机终端**暂存两个飞书测试应用的配置。App Secret 隐藏输入，文件保存在权限受限、Git 忽略的 `.local/` 目录。只在本机联调程序中使用这些文件。日常配置使用插件设置页。

@@ -1,0 +1,44 @@
+import type { PluginServerContext } from '@getpaseo/plugin/server';
+import {
+  branchesRpc,
+  catalogRpc,
+  discoveriesRpc,
+  listRpc,
+  optionsRpc,
+  pairRpc,
+  removeRpc,
+  saveRpc,
+} from './shared/rpc.ts';
+import { Store } from './server/store.ts';
+import { Bridge } from './server/bridge.ts';
+import { adapters } from './server/channels/index.ts';
+import { PaseoHost } from './server/paseo.ts';
+import { dataDirectory, paseoHome } from './server/data.ts';
+
+export default function contribute(server: PluginServerContext) {
+  const store = new Store(dataDirectory(paseoHome));
+  const host = new PaseoHost({ home: paseoHome });
+  const bridge = new Bridge(store, host, adapters);
+  server.handle(listRpc, () => bridge.list());
+  server.handle(discoveriesRpc, ({ id }) => store.discoveries(id));
+  server.handle(pairRpc, ({ id }) => store.pair(id));
+  server.handle(saveRpc, async (input) => {
+    await bridge.save(input.connection, input.credentials, input.expectedRevision);
+    return {};
+  });
+  server.handle(removeRpc, async (input) => {
+    await bridge.remove(input.id, input.expectedRevision);
+    return {};
+  });
+  server.handle(catalogRpc, () => host.catalog());
+  server.handle(optionsRpc, ({ provider, workspaceId, projectId }) =>
+    host.options(provider, workspaceId, projectId),
+  );
+  server.handle(branchesRpc, ({ projectId }) => host.branches(projectId));
+  void bridge.start();
+  return () => {
+    const stopping = bridge.stop();
+    void host.close();
+    void stopping.finally(() => store.close());
+  };
+}

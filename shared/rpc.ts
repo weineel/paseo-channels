@@ -1,0 +1,49 @@
+import { defineRpc } from '@getpaseo/plugin';
+import { z } from 'zod';
+import { catalog, connection, options, publicConnection } from './model.ts';
+const empty = z.object({});
+const byId = z.object({ id: z.string().min(1) });
+export const listRpc = defineRpc({
+  name: 'connections.list',
+  input: empty,
+  output: z.array(publicConnection),
+});
+export const saveRpc = defineRpc({
+  name: 'connections.save',
+  input: z.object({
+    connection,
+    expectedRevision: z.string().nullable(),
+    credentials: z.record(z.string(), z.string()).optional(),
+  }),
+  output: empty,
+});
+export const removeRpc = defineRpc({
+  name: 'connections.remove',
+  input: byId.extend({ expectedRevision: z.string() }),
+  output: empty,
+});
+export const pairRpc = defineRpc({
+  name: 'connections.pair',
+  input: byId,
+  output: z.object({ code: z.string(), expiresAt: z.number() }),
+});
+export const catalogRpc = defineRpc({ name: 'paseo.catalog', input: empty, output: catalog });
+export const optionsRpc = defineRpc({
+  name: 'paseo.options',
+  input: z.object({
+    provider: z.string(),
+    workspaceId: z.string().optional(),
+    projectId: z.string().optional(),
+  }),
+  output: options,
+});
+export const branchesRpc = defineRpc({
+  name: 'paseo.branches',
+  input: z.object({ projectId: z.string() }),
+  output: z.array(z.string()),
+});
+export const discoveriesRpc = defineRpc({
+  name: 'connections.discoveries',
+  input: byId,
+  output: z.array(z.object({ chatId: z.string(), name: z.string(), senderId: z.string() })),
+});

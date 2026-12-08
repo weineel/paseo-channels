@@ -1,0 +1,79 @@
+import type { ComponentProps } from 'react';
+import type * as ui from '@getpaseo/plugin/client/ui';
+
+// The harness supplies the host-owned widgets; all plugin screen logic and the RPC client are real.
+export function SettingsSection({ title, children }: ComponentProps<typeof ui.SettingsSection>) {
+  return (
+    <section aria-label={title}>
+      <h2>{title}</h2>
+      {children}
+    </section>
+  );
+}
+export function SettingsCard({ children }: ComponentProps<typeof ui.SettingsCard>) {
+  return <div>{children}</div>;
+}
+export function SettingsRow({ label, hint }: ComponentProps<typeof ui.SettingsRow>) {
+  return (
+    <div>
+      {label} {hint}
+    </div>
+  );
+}
+export function SettingsInput(props: ComponentProps<typeof ui.SettingsInput>) {
+  return (
+    <label>
+      {props.label}
+      <input
+        aria-label={props.label}
+        type={props.secureTextEntry ? 'password' : 'text'}
+        disabled={props.disabled}
+        defaultValue={props.initialValue}
+        onChange={(e) => props.onChangeText(e.target.value)}
+      />
+    </label>
+  );
+}
+export function SettingsSelect(props: ComponentProps<typeof ui.SettingsSelect>) {
+  return (
+    <label>
+      {props.label}
+      <select
+        aria-label={props.label}
+        disabled={props.disabled}
+        value={props.value}
+        onChange={(e) => props.onValueChange(e.target.value)}
+      >
+        {props.options.map((item) => (
+          <option key={item.value} value={item.value}>
+            {item.label}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+export function SettingsSwitch(props: ComponentProps<typeof ui.SettingsSwitch>) {
+  return (
+    <label>
+      {props.label}
+      <input
+        type="checkbox"
+        checked={props.value}
+        disabled={props.disabled}
+        onChange={(e) => props.onValueChange(e.target.checked)}
+      />
+    </label>
+  );
+}
+export function SettingsAction(props: ComponentProps<typeof ui.SettingsAction>) {
+  return (
+    <div>
+      {props.label} {props.hint}{' '}
+      <button disabled={props.disabled} onClick={props.onPress}>
+        {props.actionLabel}
+      </button>
+    </div>
+  );
+}
+export const copyText = async (value: string) => navigator.clipboard.writeText(value);

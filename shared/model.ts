@@ -1,0 +1,59 @@
+import { z } from 'zod';
+
+const id = z.string().min(1);
+export const channel = z.enum(['feishu', 'dingtalk', 'discord', 'telegram']);
+export const launch = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('profile'), profileId: id }),
+  z.object({
+    kind: z.literal('provider'),
+    provider: id,
+    model: id,
+    mode: id.optional(),
+    thinking: id.optional(),
+    systemPrompt: z.string().optional(),
+  }),
+]);
+export const route = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('agent'), agentId: id, share: z.boolean() }),
+  z.object({ kind: z.literal('workspace'), workspaceId: id, launch }),
+  z.object({ kind: z.literal('project'), projectId: id, baseBranch: id.optional(), launch }),
+]);
+export const group = z.object({
+  chatId: id,
+  members: z.array(id),
+  separateThreads: z.boolean(),
+  route: route.optional(),
+});
+export const connection = z.object({
+  id,
+  channel,
+  name: id,
+  enabled: z.boolean(),
+  route: route.optional(),
+  groups: z.array(group),
+  dmOverrides: z.array(z.object({ senderId: id, route })).default([]),
+});
+export type Route = z.infer<typeof route>;
+export type Launch = z.infer<typeof launch>;
+export type Connection = z.infer<typeof connection>;
+export const publicConnection = connection.extend({
+  revision: z.string(),
+  owner: z.string().nullable(),
+  hasCredentials: z.boolean(),
+  status: z.enum(['disabled', 'connecting', 'online', 'error']),
+});
+export type PublicConnection = z.infer<typeof publicConnection>;
+const named = z.object({ id, name: z.string() });
+export const catalog = z.object({
+  agents: z.array(named.extend({ workspace: z.string(), summary: z.string() })),
+  workspaces: z.array(named),
+  projects: z.array(named.extend({ git: z.boolean() })),
+  profiles: z.array(named.extend({ summary: z.string() })),
+  providers: z.array(named),
+});
+export const options = z.object({
+  models: z.array(named.extend({ thinking: z.array(named) })),
+  modes: z.array(named),
+});
+export type Catalog = z.infer<typeof catalog>;
+export type Options = z.infer<typeof options>;
