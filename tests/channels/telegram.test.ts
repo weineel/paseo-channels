@@ -1,3 +1,4 @@
+import { startTwoBots } from './two-bots.ts';
 import { verifyGroupRouting } from './group-route.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -134,4 +135,138 @@ test('Telegram token rotation checks the stable getMe ID before accepting any up
   await assert.rejects(transport.start(), /Identity mismatch/);
   assert.deepEqual(methods, ['getMe', 'getMe']);
   await transport.stop();
+});
+
+test('Telegram resumes polling after a network failure, accepts a private message and replies in the same chat', async (t) => {
+  let attempts = 0;
+  const events: Incoming[] = [],
+    states: string[] = [];
+  const replies: Record<string, unknown>[] = [];
+  let complete!: () => void;
+  const done = new Promise<void>((resolve) => {
+    complete = resolve;
+  });
+  const adapter = telegramAdapter(async (url, init) => {
+    const method = String(url).split('/').at(-1);
+    const ok = (result: unknown) => Response.json({ ok: true, result });
+    if (method === 'getMe') return ok({ is_bot: true, id: 18, username: 'Test_Bot' });
+    const body = JSON.parse(String(init?.body));
+    if (method === 'sendMessage') {
+      replies.push(body);
+      return ok({ message_id: 5 });
+    }
+    if (++attempts === 1) throw Error('transient');
+    if (body.offset === 0)
+      return ok([
+        {
+          update_id: 7,
+          message: {
+            message_id: 4,
+            from: { id: 26, first_name: 'User' },
+            chat: { id: 26, type: 'private' },
+            text: 'hi',
+          },
+        },
+      ]);
+    assert.equal(body.offset, 8);
+    complete();
+    return new Promise((_, reject) =>
+      init?.signal?.addEventListener('abort', () => reject(Error('stop')), { once: true }),
+    );
+  });
+  const transport = adapter.create(
+    { token: 'fixture' },
+    async (msg) => {
+      events.push(msg);
+    },
+    (state) => states.push(state),
+  );
+  t.after(() => transport.stop());
+  await transport.start();
+  await done;
+  assert.deepEqual(states, ['connecting', 'error', 'online']);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].kind, 'dm');
+  assert.equal(events[0].senderId, '26');
+  await transport.reply(events[0], 'answer');
+  assert.deepEqual(replies, [
+    {
+      chat_id: '26',
+      text: 'answer',
+      reply_parameters: { message_id: 4, allow_sending_without_reply: false },
+    },
+  ]);
+});
+
+test('Telegram isolates two getUpdates streams in one forum and replies with each bot in the original topic', async (t) => {
+  const answers: string[] = [];
+  const polls = new Map<string, number>();
+  const messages = [
+    {
+      message_id: 11,
+      message_thread_id: 7,
+      text: '@first_bot first',
+      entities: [{ type: 'mention', offset: 0, length: 10 }],
+    },
+    {
+      message_id: 12,
+      message_thread_id: 8,
+      text: '@other_bot second',
+      entities: [{ type: 'mention', offset: 0, length: 10 }],
+    },
+    {
+      message_id: 13,
+      message_thread_id: 7,
+      text: '@first_bot @other_bot both',
+      entities: [
+        { type: 'mention', offset: 0, length: 10 },
+        { type: 'mention', offset: 11, length: 10 },
+      ],
+    },
+  ].map((msg) => ({ ...msg, chat: { id: -100, type: 'supergroup' }, from: { id: 77 } }));
+  const adapter = telegramAdapter(async (address, init) => {
+    const [, token, method] = new URL(String(address)).pathname.split('/');
+    const body = JSON.parse(String(init?.body));
+    const ok = (result: unknown) => Response.json({ ok: true, result });
+    if (method === 'getMe')
+      return ok(
+        token === 'botA'
+          ? { id: 10, is_bot: true, username: 'first_bot' }
+          : { id: 20, is_bot: true, username: 'other_bot' },
+      );
+    if (method === 'sendMessage') {
+      assert.equal(body.chat_id, '-100');
+      if (body.text.startsWith('agent-'))
+        answers.push([token, body.message_thread_id, body.reply_parameters.message_id, body.text].join(' '));
+      return ok({ message_id: 99 });
+    }
+    assert.equal(method, 'getUpdates');
+    if (body.offset === 0) {
+      const updates = messages.map((message, i) => ({ update_id: i + 1, message }));
+      return ok(updates);
+    }
+    // Simulate an unconfirmed offset request that never reached the server.
+    polls.set(token, (polls.get(token) ?? 0) + 1);
+    return new Promise((_, reject) =>
+      init?.signal?.addEventListener('abort', () => reject(Error('stop')), { once: true }),
+    );
+  });
+  const group = await startTwoBots(
+    t,
+    'telegram',
+    adapter,
+    { A: { token: 'A' }, B: { token: 'B' } },
+    '-100',
+    '77',
+  );
+  await group.verify();
+  await group.restart();
+  await t.waitFor(() => assert.deepEqual([...polls.values()], [2, 2]));
+  await group.verify();
+  assert.deepEqual(answers.sort(), [
+    'botA 7 11 agent-A/first',
+    'botA 7 13 agent-A/both',
+    'botB 7 13 agent-B/both',
+    'botB 8 12 agent-B/second',
+  ]);
 });

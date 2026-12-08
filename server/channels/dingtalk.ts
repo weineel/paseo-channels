@@ -31,6 +31,21 @@ interface Socket extends EventTarget {
   close(): void;
 }
 
+// Stream callbacks carry a scoped session credential in this URL. Other reply
+// targets use the authenticated robot REST API on its fixed origin.
+function sessionWebhook(data: Incoming['replyData']): string | undefined {
+  if (!data?.webhook || !(Number(data.expires) > Date.now() + 1000)) return;
+  const url = URL.parse(data.webhook);
+  if (
+    url?.origin === 'https://oapi.dingtalk.com' &&
+    url.pathname === '/robot/sendBySession' &&
+    !url.username &&
+    !url.password &&
+    url.searchParams.get('session')
+  )
+    return url.href;
+}
+
 function normalize(frame: RobotFrame, clientId: string): Incoming | null {
   const senderId = frame.senderStaffId || frame.senderId;
   if (
@@ -185,19 +200,18 @@ export function dingtalkAdapter(
       }
       async function send(message: Incoming, chunk: string) {
         const target = message.replyData;
-        if (target?.webhook && Number(target.expires) > Date.now() + 1000) {
-          const url = new URL(target.webhook);
-          if (url.origin !== 'https://oapi.dingtalk.com' || url.pathname !== '/robot/send')
-            throw new Error('钉钉回复地址无效');
-          const res = await request<{ errcode: number }>(url.href, {
-            msgtype: 'text',
-            text: { content: chunk },
-          });
+        const webhook = sessionWebhook(target);
+        if (webhook) {
+          const res = await request<{ errcode: number }>(
+            webhook,
+            { msgtype: 'text', text: { content: chunk } },
+            await robotToken(),
+          );
           if (res.errcode !== 0) throw new Error('钉钉拒绝回复');
           return;
         }
         const group = message.kind === 'group';
-        if (!group && !target?.staffId) throw new Error('钉钉单聊回复窗口已过期');
+        if (group ? !message.chatId : !target?.staffId) throw new Error('缺少钉钉会话回复目标');
         const path = group ? '/robot/groupMessages/send' : '/robot/oToMessages/batchSend';
         const result = await request<{ processQueryKey?: string }>(
           base + path,

@@ -1,3 +1,4 @@
+import { bots, startTwoBots } from './two-bots.ts';
 import { verifyGroupRouting } from './group-route.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -58,7 +59,7 @@ test('DingTalk Stream admits the targeted robot callback, ACKs after admission, 
     robotCode: 'robot_A',
     chatbotUserId: 'botDingId',
     atUsers: [{ dingtalkId: 'botDingId' }],
-    sessionWebhook: 'https://oapi.dingtalk.com/robot/send?sessionToken=fixture',
+    sessionWebhook: 'https://oapi.dingtalk.com/robot/sendBySession?session=fixture',
     sessionWebhookExpiredTime: 1,
   };
   const topic = '/v1.0/im/bot/messages/get';
@@ -79,28 +80,193 @@ test('DingTalk Stream admits the targeted robot callback, ACKs after admission, 
   await transport.stop();
 });
 
-test('DingTalk rejects a reply webhook outside the official endpoint without issuing a request', async () => {
-  let calls = 0;
-  const transport = dingtalkAdapter(async () => {
-    calls++;
+test('DingTalk replies through the official session webhook, then falls back to robot REST for unknown URLs', async () => {
+  const calls: { url: string; body: object; headers: Headers }[] = [];
+  const transport = dingtalkAdapter(async (address, options) => {
+    const url = String(address);
+    calls.push({ url, body: JSON.parse(String(options?.body)), headers: new Headers(options?.headers) });
+    if (url.endsWith('/accessToken')) return Response.json({ accessToken: 'test', expireIn: 7200 });
+    if (url.endsWith('/groupMessages/send')) return Response.json({ processQueryKey: 'sent' });
     return Response.json({ errcode: 0 });
   }).create(
-    { clientId: 'test', clientSecret: 'secret' },
+    { clientId: 'test', clientSecret: 'fixture' },
     async () => {},
     () => {},
   );
+  const official = 'https://oapi.dingtalk.com/robot/sendBySession?session=fixture';
+  const target = { webhook: official, expires: String(Date.now() + 3600000), robotCode: 'test' };
   const msg: Incoming = {
     kind: 'group',
-    chatId: 'g',
-    senderId: 'u',
-    id: 'm',
+    chatId: 'group',
+    senderId: 'user',
+    id: 'msg',
     mentioned: true,
-    text: 'hi',
-    replyData: { webhook: 'https://example.invalid/robot/send', expires: String(Date.now() + 3600000) },
+    text: 'question',
+    replyData: target,
   };
-  await assert.rejects(transport.reply(msg, 'result'), {
-    message: '钉钉回复失败，请检查机器人消息权限和会话状态',
-  });
-  assert.equal(calls, 0);
+  await transport.reply(msg, 'result');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, 'https://api.dingtalk.com/v1.0/oauth2/accessToken');
+  assert.equal(calls[1].url, official);
+  assert.deepEqual(calls[1].body, { msgtype: 'text', text: { content: 'result' } });
+  assert.equal(calls[1].headers.get('x-acs-dingtalk-access-token'), 'test');
+
+  for (const webhook of [
+    'https://unknown.invalid/robot/sendBySession?session=fixture',
+    'https://oapi.dingtalk.com/robot/send?access_token=other',
+    'malformed',
+  ]) {
+    const first = calls.length;
+    await transport.reply({ ...msg, replyData: { ...target, webhook } }, 'again');
+    assert.ok(
+      calls.slice(first).every((call) => new URL(call.url).origin === 'https://api.dingtalk.com'),
+    );
+    assert.equal(calls.at(-1)?.url, 'https://api.dingtalk.com/v1.0/robot/groupMessages/send');
+  }
+  const last = calls.length;
+  await assert.rejects(
+    transport.reply({ ...msg, kind: 'dm', replyData: { ...target, webhook: 'bad' } }, 'no target'),
+  );
+  assert.equal(calls.length, last);
   await transport.stop();
+});
+
+test('DingTalk admits private messages after reconnect and replies only to their original sender', async (t) => {
+  const sockets: StreamSocket[] = [];
+  const states: string[] = [],
+    events: Incoming[] = [];
+  const sent: { path: string; data: Record<string, unknown> }[] = [];
+  const adapter = dingtalkAdapter(
+    async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      sent.push({ path, data: JSON.parse(String(init?.body)) });
+      if (path.endsWith('/open'))
+        return Response.json({ endpoint: 'wss://gateway.invalid', ticket: 'test' });
+      if (path.endsWith('/accessToken')) return Response.json({ accessToken: 'token', expireIn: 7200 });
+      return Response.json({ processQueryKey: 'ok' });
+    },
+    () => {
+      const ws = new StreamSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  );
+  const transport = adapter.create(
+    { clientId: 'receiver', clientSecret: 'fixture' },
+    async (msg) => {
+      events.push(msg);
+    },
+    (state) => states.push(state),
+  );
+  t.after(() => transport.stop());
+  await transport.start();
+  sockets[0].dispatchEvent(new Event('open'));
+  sockets[0].close();
+  for (let i = 0; i < 100 && sockets.length < 2; i++)
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(sockets.length, 2);
+  const frame = {
+    msgId: 'private-1',
+    msgtype: 'text',
+    text: { content: 'hello' },
+    conversationType: '1',
+    conversationId: 'private-chat',
+    senderStaffId: 'the-user',
+    senderNick: 'User',
+    robotCode: 'receiver',
+  };
+  sockets[0].push('/v1.0/im/bot/messages/get', 'stale', frame);
+  sockets[1].dispatchEvent(new Event('open'));
+  sockets[1].push('/v1.0/im/bot/messages/get', 'current', frame);
+  assert.deepEqual(states, ['connecting', 'online', 'connecting', 'online']);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].kind, 'dm');
+  assert.equal(events[0].mentioned, false);
+  await transport.reply(events[0], 'answer');
+  assert.deepEqual(sent.at(-1), {
+    path: '/v1.0/robot/oToMessages/batchSend',
+    data: {
+      robotCode: 'receiver',
+      msgKey: 'sampleText',
+      msgParam: '{"content":"answer"}',
+      userIds: ['the-user'],
+    },
+  });
+});
+
+test('DingTalk isolates two Stream robots in one group through admission, replay, binding and reply', async (t) => {
+  const sockets = new Map<string, StreamSocket>();
+  const answers: string[] = [];
+  const adapter = dingtalkAdapter(
+    async (address, init) => {
+      const url = new URL(String(address));
+      const body = JSON.parse(String(init?.body));
+      if (url.pathname.endsWith('/open'))
+        return Response.json({ endpoint: 'wss://gateway.invalid', ticket: body.clientId });
+      if (url.pathname.endsWith('/accessToken'))
+        return Response.json({ accessToken: body.appKey, expireIn: 7200 });
+      assert.equal(url.pathname, '/robot/sendBySession');
+      if (body.text.content.startsWith('agent-')) {
+        answers.push(
+          [
+            new Headers(init?.headers).get('x-acs-dingtalk-access-token'),
+            url.searchParams.get('session'),
+            body.text.content,
+          ].join(' '),
+        );
+      }
+      return Response.json({ errcode: 0 });
+    },
+    (address) => {
+      const socket = new StreamSocket();
+      sockets.set(new URL(address).searchParams.get('ticket')!, socket);
+      return socket;
+    },
+  );
+  const group = await startTwoBots(
+    t,
+    'dingtalk',
+    adapter,
+    {
+      A: { clientId: 'ding-A', clientSecret: 'fixture-A' },
+      B: { clientId: 'ding-B', clientSecret: 'fixture-B' },
+    },
+    'group',
+    'member',
+  );
+  await t.waitFor(() => assert.equal(sockets.size, 2));
+  for (const bot of bots) {
+    const socket = sockets.get('ding-' + bot)!;
+    socket.dispatchEvent(new Event('open'));
+    // The app-scoped callback identifies the receiving bot, even in the same group.
+    for (const [msgId, targets] of [
+      ['first', ['A']],
+      ['second', ['B']],
+      ['both', ['A', 'B']],
+    ] as const) {
+      const frame = {
+        conversationType: '2',
+        conversationId: 'group',
+        senderStaffId: 'member',
+        msgId,
+        msgtype: 'text',
+        chatbotUserId: 'user-' + bot,
+        robotCode: 'robot-' + bot,
+        text: { content: msgId },
+        atUsers: targets.map((id) => ({ dingtalkId: 'user-' + id })),
+        isInAtList: targets.some((id) => id === bot),
+        sessionWebhook: 'https://oapi.dingtalk.com/robot/sendBySession?session=' + bot + '-' + msgId,
+        sessionWebhookExpiredTime: Date.now() + 3600000,
+      };
+      socket.push('/v1.0/im/bot/messages/get', msgId + '-delivery', frame);
+      socket.push('/v1.0/im/bot/messages/get', msgId + '-retry', frame);
+    }
+  }
+  await group.verify();
+  assert.deepEqual(answers.sort(), [
+    'ding-A A-both agent-A/both',
+    'ding-A A-first agent-A/first',
+    'ding-B B-both agent-B/both',
+    'ding-B B-second agent-B/second',
+  ]);
 });
