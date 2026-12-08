@@ -40,6 +40,7 @@ export const publicConnection = connection.extend({
   revision: z.string(),
   owner: z.string().nullable(),
   hasCredentials: z.boolean(),
+  lastUnconfirmed: z.number().optional(),
   status: z.enum(['disabled', 'connecting', 'online', 'error']),
 });
 export type PublicConnection = z.infer<typeof publicConnection>;

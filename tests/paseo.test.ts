@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { PaseoHost } from '../server/paseo.ts';
 import { ActionError } from '../server/errors.ts';
+import type { Route } from '../shared/model.ts';
 
 test('回复一个已完成的 IM 消息时只取该回合的最终答复', async () => {
   const page = {
@@ -16,7 +17,10 @@ test('回复一个已完成的 IM 消息时只取该回合的最终答复', asyn
   };
   const api = { agents: { ref: () => ({ timeline: { refetch: async () => page } }) } };
   const host = new PaseoHost({ api: api as never });
-  assert.deepEqual(await host.run('agent', 'im-1', 'test', true), { text: '给 A 的结果' });
+  assert.deepEqual(await host.run('agent', 'im-1', 'test', true), {
+    text: '给 A 的结果',
+    turnId: 'first',
+  });
 });
 
 test('宿主合并外部消息时不把混合答复送给某个群', async () => {
@@ -65,7 +69,7 @@ test('用户项先入时间线、稍后获得回合标识时等待最终归属',
     },
   };
   const host = new PaseoHost({ api: api as never });
-  assert.deepEqual(await host.run('a', 'm', 'ping', true), { text: 'pong' });
+  assert.deepEqual(await host.run('a', 'm', 'ping', true), { text: 'pong', turnId: 't' });
   assert.equal(sends, 0);
 });
 
@@ -122,5 +126,136 @@ test('当前 IM 回合等待审批时给出 Paseo 提示，审批结束后继续
   const host = new PaseoHost({ api: api as never });
   assert.ok((await host.run('a', 'm', '继续', true)).permission);
   approved = true;
-  assert.deepEqual(await host.run('a', 'm', '继续', true), { text: '完成' });
+  assert.deepEqual(await host.run('a', 'm', '继续', true), { text: '完成', turnId: 'owned' });
+});
+
+test('已保存回合在时间线中缺失或发生归属冲突时，保留原回合并停止重发', async () => {
+  let sends = 0;
+  for (const observed of [undefined, 'different-turn']) {
+    const entries = observed
+      ? [
+          { turnId: observed, item: { type: 'user_message', clientMessageId: 'm', text: '请求' } },
+          { turnId: observed, item: { type: 'assistant_message', text: '其他回合的答复' } },
+        ]
+      : [];
+    const api = {
+      agents: {
+        ref: () => ({
+          send: async () => {
+            sends++;
+          },
+          timeline: { refetch: async () => ({ entries, agent: { status: 'idle' }, hasOlder: false }) },
+        }),
+      },
+    };
+    const host = new PaseoHost({ api: api as never });
+    await assert.rejects(
+      host.run('a', 'm', '请求', true, { turnId: 'original' }),
+      (reason: unknown) => reason instanceof ActionError && reason.turnId === 'original',
+    );
+  }
+  assert.equal(sends, 0);
+});
+
+test('运行中的回合先记录 ID，宿主稍后报错时仍能关联原回合', async () => {
+  const saved: string[] = [];
+  let reads = 0;
+  const api = {
+    agents: {
+      ref: () => ({
+        timeline: {
+          refetch: async () => {
+            if (reads > 0) assert.deepEqual(saved, ['owned']);
+            return {
+              agent: { status: reads++ === 0 ? 'running' : 'error' },
+              entries: [
+                { turnId: 'owned', item: { type: 'user_message', clientMessageId: 'm', text: '请求' } },
+              ],
+              hasOlder: false,
+            };
+          },
+        },
+      }),
+    },
+  };
+  const host = new PaseoHost({ api: api as never });
+  await assert.rejects(
+    host.run('a', 'm', '请求', true, { onTurnKnown: (id) => saved.push(id) }),
+    (reason: unknown) => reason instanceof ActionError && reason.turnId === 'owned',
+  );
+  assert.deepEqual(saved, ['owned']);
+});
+
+test('核对恢复历史期间关闭宿主，或派发授权已失效时，不会发起新的回合', async () => {
+  let sends = 0;
+  for (const closeHost of [true, false]) {
+    const api = {
+      agents: {
+        ref: () => ({
+          send: async () => {
+            sends++;
+          },
+          timeline: {
+            refetch: async () => {
+              if (closeHost) await host.close();
+              return { entries: [], agent: { status: 'idle' }, hasOlder: false };
+            },
+          },
+        }),
+      },
+    };
+    const host: PaseoHost = new PaseoHost({ api: api as never });
+    await assert.rejects(
+      host.run('a', 'm', '请求', true, {
+        assertCurrent: () => {
+          if (!closeHost) throw new ActionError('已停用');
+        },
+      }),
+      (reason: unknown) =>
+        reason instanceof Error &&
+        (closeHost ? reason.name === 'AbortError' : reason.message === '已停用'),
+    );
+  }
+  assert.equal(sends, 0);
+});
+
+test('工作区与 agent 创建前都校验连接是否仍允许派发', async () => {
+  const route: Route = {
+    kind: 'project',
+    projectId: 'p',
+    launch: { kind: 'provider', provider: 'codex', model: 'model' },
+  };
+  for (const stopAt of ['workspace', 'agent']) {
+    const created: string[] = [];
+    const api = {
+      agents: { ref: () => ({ refresh: async () => undefined }) },
+      workspaces: {
+        ref: () => ({ refresh: async () => undefined }),
+        create: async () => {
+          created.push('workspace');
+          return {
+            agents: {
+              create: async () => {
+                created.push('agent');
+              },
+            },
+          };
+        },
+      },
+      projects: { list: async () => ({ projects: [{ projectId: 'p', projectRootPath: '/tmp' }] }) },
+      providers: {
+        listAvailable: async () => ({ providers: [{ provider: 'codex', available: true }] }),
+        listModels: async () => ({ models: [{ id: 'model' }] }),
+        listModes: async () => ({ modes: [] }),
+      },
+    };
+    const host = new PaseoHost({ api: api as never });
+    await assert.rejects(
+      host.resolve(route, '工作区', 'key', undefined, () => {
+        if (stopAt === 'workspace' || created.includes('workspace')) throw new ActionError('已停用');
+      }),
+      /已停用/,
+    );
+    assert.deepEqual(created, stopAt === 'workspace' ? [] : ['workspace']);
+  }
 });

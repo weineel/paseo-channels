@@ -25,3 +25,12 @@ export const channelFields: Record<Channel, CredentialField[]> = {
   discord: [{ key: 'token', label: 'Bot Token', secret: true }],
   telegram: [{ key: 'token', label: 'Bot Token', secret: true }],
 };
+
+// A stable field identifies the bot across secret rotations. A rotating credential
+// only identifies identical tokens; its replacement must be verified by the adapter.
+export const credentialIdentity: Record<Channel, { kind: 'stable' | 'rotating'; field: string }> = {
+  feishu: { kind: 'stable', field: 'appId' },
+  dingtalk: { kind: 'stable', field: 'clientId' },
+  discord: { kind: 'rotating', field: 'token' },
+  telegram: { kind: 'rotating', field: 'token' },
+};

@@ -42,6 +42,9 @@ test('Discord gateway binds the READY bot before messages, and a refused identit
         this.emit('raw',{t:'READY',d:{user:{id:'417'}}});
         this.emit('clientReady',{user:{id:'417'}});
         this.emit('raw',message);
+        this.emit('reconnecting');
+        this.emit('resume');
+        this.emit('raw',message);
       }
       async destroy() {}
     }
@@ -54,13 +57,148 @@ test('Discord gateway binds the READY bot before messages, and a refused identit
     import assert from 'node:assert/strict';
     import {discord} from ${JSON.stringify(adapter)};
     for (const accept of [true,false]) {
-      const seen=[];
-      const t=discord.create({token:'fixture'}, async msg=>{seen.push(msg.text)},()=>{},id=>{
+      const seen=[], states=[];
+      const t=discord.create({token:'fixture'}, async msg=>{seen.push(msg.text)},state=>states.push(state),id=>{
         seen.push(id); if (!accept) throw new Error('wrong identity');
       });
       await t.start(); await t.stop();
-      assert.deepEqual(seen,accept?['417','test']:['417']);
+      assert.deepEqual(seen,accept?['417','test','test']:['417']);
+      assert.deepEqual(states,accept?['connecting','online','connecting','online']:['connecting','error']);
     }
+  `;
+  execFileSync(process.execPath, ['--input-type=module', '--eval', script], {
+    env: { ...process.env, PASEO_HOME: dir },
+    stdio: 'pipe',
+  });
+});
+
+test('Feishu admits events across connections in callback order while names can resolve out of order', async (t) => {
+  const { execFileSync } = await import('node:child_process');
+  const dir = mkdtempSync(join(tmpdir(), 'paseo-channel-feishu-order-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const plugin = join(dir, 'plugin');
+  const dep = join(plugin, 'node_modules', '@larksuiteoapi', 'node-sdk');
+  mkdirSync(dep, { recursive: true });
+  writeFileSync(
+    join(dir, 'config.json'),
+    JSON.stringify({ plugins: { 'paseo-channel': { source: 'directory', path: plugin } } }),
+  );
+  writeFileSync(
+    join(dep, 'index.js'),
+    `
+    const sockets = new Map(), replies = [],
+      lookups = [];
+    class Client {
+      im = { v1: { message: { reply: async request => {
+        replies.push(request);
+        return {code:0,data:{message_id:'sent-' + replies.length,parent_id:request.path.message_id,chat_id:'slow',thread_id:'thread'}};
+      } } } };
+      constructor({ appId }) {
+        this.id = appId;
+      }
+      request({ url }) {
+        if (url.endsWith('/bot/v3/info'))
+          return Promise.resolve({ code: 0, bot: { open_id: this.id } });
+        return new Promise((resolve) =>
+          lookups.push({ url, finish: (name) => resolve({ data: { name } }) }),
+        );
+      }
+    }
+    class EventDispatcher {
+      register(events) {
+        return events;
+      }
+    }
+    class WSClient {
+      constructor(opts) {
+        this.opts = opts;
+      }
+      start({ eventDispatcher }) {
+        sockets.set(this.opts.appId, eventDispatcher['im.message.receive_v1']);
+        this.opts.onReady();
+      }
+      close() {}
+    }
+    module.exports = {
+      Client,
+      WSClient,
+      EventDispatcher,
+      LoggerLevel: { fatal: 0 },
+      sockets,
+      lookups,
+      replies,
+    };
+  `,
+  );
+  const sdkModule = join(dep, 'index.js');
+  const adapter = new URL('../../server/channels/feishu.ts', import.meta.url).href;
+  const script = `
+    import assert from 'node:assert/strict';
+    import { feishu } from ${JSON.stringify(adapter)};
+    import sdk from ${JSON.stringify(sdkModule)};
+    const seen = [];
+    const connect = (id) =>
+      feishu.create(
+        { appId: id, appSecret: 'fixture' },
+        async (msg) => {
+          seen.push(msg);
+        },
+        () => {},
+      );
+    const a = connect('A'),
+      b = connect('B');
+    await Promise.all([a.start(), b.start()]);
+    function emit(bot, chat, id) {
+      return sdk.sockets.get(bot)({
+        app_id: bot,
+        sender: { sender_type: 'user', sender_id: { open_id: 'user' } },
+        message: {
+          message_type: 'text',
+          chat_type: 'group',
+          chat_id: chat,
+          message_id: id,
+          content: '{"text":"@_user_1 hello"}',
+          mentions: [{ key: '@_user_1', id: { open_id: bot }, name: 'bot' }],
+        },
+      });
+    }
+    const first = emit('A', 'slow', 'one');
+    assert.deepEqual(
+      seen.map((m) => m.id),
+      ['one'],
+    );
+    const slow = a.chatName(seen[0]);
+    const second = emit('B', 'fast', 'two');
+    const third = emit('A', 'fast', 'three');
+    assert.deepEqual(
+      seen.map((m) => m.id),
+      ['one', 'two', 'three'],
+    );
+    const fast = b.chatName(seen[1]);
+    sdk.lookups.find((x) => x.url.endsWith('/fast')).finish('Fast');
+    assert.equal(await fast, 'Fast');
+    sdk.lookups.find((x) => x.url.endsWith('/slow')).finish('Slow');
+    assert.equal(await slow, 'Slow');
+    await Promise.all([first, second, third]);
+    await emit('B', 'fast', 'four');
+    assert.equal(seen.at(-1).chatName, 'Fast');
+    assert.equal(sdk.lookups.length, 2);
+    const receipts = [];
+    const original = {...seen[0],threadId:'thread'};
+    for (const stage of ['notice','answer','answer']) {
+      await a.reply(original,'same text',{ sent:0,stage,confirm(){},receipt:r=>receipts.push(r) });
+    }
+    assert.notEqual(sdk.replies[0].data.uuid,sdk.replies[1].data.uuid);
+    assert.equal(sdk.replies[1].data.uuid,sdk.replies[2].data.uuid);
+    assert.deepEqual(receipts[1],{messageId:'sent-2',parentId:'one',chatId:'slow',threadId:'thread'});
+    let authorized = true;
+    await assert.rejects(a.reply(original,'x'.repeat(3600),{
+      sent:0, stage:'answer', confirm(){authorized=false},
+      assertCurrent(){if(!authorized) throw Error('revoked')},
+    }));
+    assert.equal(sdk.replies.length,4);
+    await a.stop();
+    await b.stop();
   `;
   execFileSync(process.execPath, ['--input-type=module', '--eval', script], {
     env: { ...process.env, PASEO_HOME: dir },

@@ -5,6 +5,7 @@
   "type": "module",
   "description": "Connect messaging bots to Paseo agents and workspaces.",
   "files": [
+    "npm-shrinkwrap.json",
     "paseo-plugin.json",
     "index.client.tsx",
     "index.server.ts",

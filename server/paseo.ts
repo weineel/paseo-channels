@@ -22,6 +22,11 @@ const exec = promisify(execFile);
 const quiet = { debug() {}, info() {}, warn() {}, error() {} };
 type Binding = { workspaceId: string; agentId: string };
 type Page = Awaited<ReturnType<PaseoAgentHandle['timeline']['refetch']>>;
+export interface RunOptions {
+  turnId?: string;
+  onTurnKnown?(turnId: string): void;
+  assertCurrent?(): void;
+}
 // Only fixed, actionable business messages may be relayed to IM. SDK and
 // transport errors remain private and can be retried by the dispatcher.
 
@@ -145,6 +150,7 @@ async function readTurn(
   messageId: string,
   expectedText: string,
   searchHistory = false,
+  knownTurnId?: string,
 ) {
   let cursor: Page['startCursor'] = null;
   let snapshot: Page['agent'] = null;
@@ -166,12 +172,15 @@ async function readTurn(
     );
     if (source) {
       if (source.item.type !== 'user_message' || source.item.text !== expectedText) {
-        throw new ActionError('宿主修改或合并了消息，无法确认答复归属。');
+        throw new ActionError('宿主修改或合并了消息，无法确认答复归属。', knownTurnId);
+      }
+      if (knownTurnId && source.turnId !== knownTurnId) {
+        throw new ActionError('宿主时间线与已保存的回合不一致，请在 Paseo 核对。', knownTurnId);
       }
       if (!source.turnId) return { snapshot, seen: true, turnId: undefined, text: undefined };
       const turn = accumulated.filter((e) => e.turnId === source.turnId);
       if (turn.some((e) => e.item.type === 'user_message' && e.item.clientMessageId !== messageId)) {
-        throw new ActionError('此回合包含其他来源的消息，无法单独投递。');
+        throw new ActionError('此回合包含其他来源的消息，无法单独投递。', knownTurnId);
       }
       const assistant = turn.findLast((e) => e.item.type === 'assistant_message' && e.item.text.trim());
       return {
@@ -183,6 +192,7 @@ async function readTurn(
     }
     cursor = searchHistory && page.hasOlder ? page.startCursor : null;
   } while (cursor);
+  if (knownTurnId) throw new ActionError('未找到已保存回合对应的原消息，请在 Paseo 核对。', knownTurnId);
   return { snapshot, seen: false, turnId: undefined, text: undefined };
 }
 
@@ -212,6 +222,7 @@ export class PaseoHost {
     const readLock = async () =>
       JSON.parse(await readFile(lockFile, 'utf8')) as { pid: number; listen: string; serverId: string };
     const lock = await readLock();
+    this.#stop.signal.throwIfAborted();
     if (!Number.isSafeInteger(lock.pid) || !lock.listen || !lock.serverId)
       throw new Error('Paseo daemon 尚未就绪。');
     const client = createHostClient(lock.listen, {
@@ -223,6 +234,7 @@ export class PaseoHost {
       reconnect: { enabled: false },
       localCredential: async () => {
         const current = await readLock();
+        this.#stop.signal.throwIfAborted();
         if (
           current.pid !== lock.pid ||
           current.serverId !== lock.serverId ||
@@ -237,6 +249,7 @@ export class PaseoHost {
     const api = createPaseoApi(client);
     try {
       await client.connect();
+      this.#stop.signal.throwIfAborted();
       return await action(api);
     } finally {
       this.#clients.delete(client);
@@ -327,7 +340,13 @@ export class PaseoHost {
     });
   }
 
-  resolve(route: Route, title: string, key: string, previous?: Binding): Promise<Binding> {
+  resolve(
+    route: Route,
+    title: string,
+    key: string,
+    previous?: Binding,
+    assertCurrent?: () => void,
+  ): Promise<Binding> {
     return this.#withApi(async (api) => {
       if (previous) return checkBinding(api, previous.agentId, previous.workspaceId);
       if (route.kind === 'agent') return checkBinding(api, route.agentId);
@@ -363,6 +382,8 @@ export class PaseoHost {
         if (route.baseBranch && !(await projectBranches(project)).includes(route.baseBranch)) {
           throw new ActionError('基准分支不存在，请在设置页重新选择。');
         }
+        this.#stop.signal.throwIfAborted();
+        assertCurrent?.();
         workspace = await api.workspaces.create({
           title: name,
           workspaceId,
@@ -382,6 +403,8 @@ export class PaseoHost {
       } else {
         throw new ActionError('工作区目录不可用，请重新选择。');
       }
+      this.#stop.signal.throwIfAborted();
+      assertCurrent?.();
       const agent = await workspace.agents.create({
         config,
         title: name,
@@ -398,32 +421,43 @@ export class PaseoHost {
     messageId: string,
     text: string,
     recovering: boolean,
-  ): Promise<{ text: string; permission?: boolean }> {
+    options: RunOptions = {},
+  ): Promise<{ text: string; turnId: string; permission?: boolean }> {
     return this.#withApi(async (api) => {
       const agent = api.agents.ref(agentId);
-      let observation = recovering ? await readTurn(agent, messageId, text, true) : undefined;
+      let knownTurnId = options.turnId;
+      let observation =
+        recovering || knownTurnId
+          ? await readTurn(agent, messageId, text, true, knownTurnId)
+          : undefined;
       if (!observation?.seen) {
         // Admission is durable in the host. Identical queued/completed sends
         // coalesce by key; a pending receipt of unknown outcome refuses replay.
+        this.#stop.signal.throwIfAborted();
+        options.assertCurrent?.();
         await agent.send(text, { messageId, activeTurnBehavior: 'queue' });
       }
       let unsettledAt: number | undefined;
       while (!this.#stop.signal.aborted) {
-        observation ??= await readTurn(agent, messageId, text, recovering);
+        observation ??= await readTurn(agent, messageId, text, recovering || !!knownTurnId, knownTurnId);
         const { snapshot, turnId } = observation;
-        if (snapshot?.archivedAt) throw new ActionError('聊天已归档，请重新选择消息去向。');
+        if (turnId && !knownTurnId) {
+          options.onTurnKnown?.(turnId);
+          knownTurnId = turnId;
+        }
+        if (snapshot?.archivedAt) throw new ActionError('聊天已归档，请重新选择消息去向。', knownTurnId);
         const activeId = snapshot?.activeTurn?.turnId;
         const running =
           snapshot?.status === 'running' || snapshot?.status === 'initializing' || Boolean(activeId);
         const otherTurn = Boolean(activeId && turnId && activeId !== turnId);
         const pendingApproval = Boolean(snapshot?.pendingPermissions?.length);
-        if (turnId && activeId === turnId && pendingApproval) return permissionReply;
+        if (turnId && activeId === turnId && pendingApproval) return { ...permissionReply, turnId };
 
         if (turnId && snapshot && (!running || otherTurn)) {
           if (!otherTurn && snapshot.status === 'error') {
-            throw new ActionError('Paseo 回合失败，请在 Paseo 查看详情。');
+            throw new ActionError('Paseo 回合失败，请在 Paseo 查看详情。', turnId);
           }
-          if (observation.text) return { text: observation.text };
+          if (observation.text) return { text: observation.text, turnId };
         }
         // Queue acknowledgment, provider user row, turn ID and final text can
         // arrive in separate snapshots. Give quiet timelines time to settle.
@@ -432,7 +466,7 @@ export class PaseoHost {
           if (Date.now() - unsettledAt > 10_000) {
             const queue = await agent.queue.list();
             if (!queue.items.some((item) => item.id === messageId)) {
-              throw new ActionError('未找到可确认归属的最终答复，请在 Paseo 查看该聊天。');
+              throw new ActionError('未找到可确认归属的最终答复，请在 Paseo 查看该聊天。', knownTurnId);
             }
             unsettledAt = Date.now();
           }

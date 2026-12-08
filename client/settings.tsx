@@ -255,6 +255,12 @@ function ConnectionEditor({
       </SettingsSection>
       <SettingsSection title="机器人凭据">
         <SettingsCard>
+          {!!current?.lastUnconfirmed && (
+            <SettingsRow
+              label="有答复未确认送达"
+              hint={new Date(current.lastUnconfirmed).toLocaleString() + ' · 请在 Paseo 查看对应聊天。'}
+            />
+          )}
           {!!current?.hasCredentials && (
             <SettingsRow label="凭据已配置" hint="留空沿用已保存的凭据。更新时请填写本组全部字段。" />
           )}

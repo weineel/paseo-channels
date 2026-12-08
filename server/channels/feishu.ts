@@ -1,7 +1,7 @@
 import { loadSdk } from './sdk.ts';
 import type { Client, WSClient } from '@larksuiteoapi/node-sdk';
 import type { ChannelAdapter, Incoming } from '../../shared/channel.ts';
-import { credential, digest, replyKey, textChunks } from './common.ts';
+import { credential, replyBatch, replyKey, textChunks } from './common.ts';
 
 interface FeishuEvent {
   sender: { sender_type: string; sender_id?: { open_id?: string } };
@@ -101,7 +101,7 @@ export const feishu: ChannelAdapter = {
   create(credentials, receive, status) {
     const appId = credential(credentials, 'appId');
     const appSecret = credential(credentials, 'appSecret');
-    const chatNames = new Map<string, Promise<string | undefined>>();
+    const chatNames = new Map<string, { name?: string; lookup: Promise<string | undefined> }>();
     let client: Client | undefined;
     let socket: WSClient | undefined;
     let stopped = false;
@@ -133,29 +133,9 @@ export const feishu: ChannelAdapter = {
               if (stopped || (event.app_id && event.app_id !== appId)) return;
               const incoming = feishuMessage(event, ownId);
               if (!incoming) return;
-              // Receive events only contain IDs. Use the display name when the app can read it.
-              // Keep the lookup short so the stream callback can ACK promptly.
-              let name = chatNames.get(incoming.chatId);
-              if (!name) {
-                const lookup =
-                  incoming.kind === 'group'
-                    ? '/open-apis/im/v1/chats/' + encodeURIComponent(incoming.chatId)
-                    : '/open-apis/contact/v3/users/' +
-                      encodeURIComponent(incoming.senderId) +
-                      '?user_id_type=open_id';
-                name = api
-                  .request<{ data?: { name?: string; user?: { name?: string } } }>({
-                    method: 'GET',
-                    url: lookup,
-                    timeout: 700,
-                  })
-                  .then((response) => response.data?.name ?? response.data?.user?.name)
-                  .catch(() => undefined);
-                if (chatNames.size >= 256) chatNames.delete(chatNames.keys().next().value!);
-                chatNames.set(incoming.chatId, name);
-              }
-              incoming.chatName = await name;
-              if (!stopped) await receive(incoming);
+              // Calling receive before any await preserves admission order across chats and connections.
+              incoming.chatName = chatNames.get(incoming.chatId)?.name;
+              await receive(incoming);
             },
           });
           socket = new sdk.WSClient({
@@ -190,15 +170,48 @@ export const feishu: ChannelAdapter = {
         stopped = true;
         socket?.close({ force: true });
       },
+      async chatName(message) {
+        if (!client || stopped) return;
+        const cached = chatNames.get(message.chatId);
+        if (cached) return cached.lookup;
+        const url =
+          message.kind === 'group'
+            ? '/open-apis/im/v1/chats/' + encodeURIComponent(message.chatId)
+            : '/open-apis/contact/v3/users/' +
+              encodeURIComponent(message.senderId) +
+              '?user_id_type=open_id';
+        const lookup = client
+          .request<{ data?: { name?: string; user?: { name?: string } } }>({
+            method: 'GET',
+            url,
+            timeout: 700,
+          })
+          .then((response) => response.data?.name || response.data?.user?.name)
+          .catch(() => undefined);
+        const entry: { name?: string; lookup: Promise<string | undefined> } = { lookup };
+        if (chatNames.size >= 256) chatNames.delete(chatNames.keys().next().value!);
+        chatNames.set(message.chatId, entry);
+        entry.name = await lookup;
+        if (!entry.name && chatNames.get(message.chatId) === entry) chatNames.delete(message.chatId);
+        return entry.name;
+      },
       async reply(message, text, delivery) {
         if (!client || stopped) throw new Error('飞书连接已停止');
         try {
-          const batch = digest(text);
+          const batch = replyBatch(text, delivery);
           for (const chunk of textChunks(text, 3500, delivery)) {
             const response = await client.im.v1.message.reply(
               feishuReply(message, chunk.text, batch, chunk.index),
             );
             if (response.code !== 0) throw new Error('飞书拒绝回复');
+            const receipt = response.data;
+            if (receipt?.message_id)
+              delivery?.receipt?.({
+                messageId: receipt.message_id,
+                parentId: receipt.parent_id,
+                chatId: receipt.chat_id,
+                threadId: receipt.thread_id,
+              });
           }
         } catch {
           throw new Error('飞书回复失败，请检查发消息权限和原消息状态');

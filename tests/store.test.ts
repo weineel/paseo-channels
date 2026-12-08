@@ -160,4 +160,67 @@ test('工作区变更新建绑定，参数变更继续使用原 agent；取消�
   assert.notEqual(store.binding(store.pending()[2]).key, binding.key);
   store.save({ ...spec, groups: [] });
   assert.equal(store.current(job), false);
+  assert.throws(() => store.bind(job, binding.key, { agentId: 'old', workspaceId: 'w' }), /去向/);
+});
+
+test('另一群关闭共享时，已绑定请求停止派发，尚未绑定的请求也不能恢复旧的共享权限', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'channel-sharing-revoked-'));
+  const store = new Store(dir);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const shared = { kind: 'agent', agentId: 'one', share: true } as const;
+  const target = { agentId: 'one', workspaceId: 'w' };
+  const group = { chatId: 'g', members: ['allowed'], separateThreads: false };
+  const spec = { ...bot, route: shared, groups: [group] };
+  for (const id of ['a', 'b']) {
+    store.save({ ...spec, id }, { appId: id, appSecret: 'fake' });
+    store.accept(id, { ...dm, text: store.pair(id).code });
+  }
+  const message: Incoming = { ...dm, kind: 'group', chatId: 'g', senderId: 'allowed', mentioned: true };
+  store.accept('a', message);
+  store.accept('b', message);
+  store.accept('a', { ...message, id: 'queued' });
+  const [a, b, queued] = store.pending();
+  const binding = store.binding(a);
+  store.bind(a, binding.key, target);
+  store.bind(b, store.binding(b).key, target);
+  assert.ok(store.current(b));
+
+  store.save({ ...spec, id: 'a', groups: [{ ...group, route: { ...shared, share: false } }] });
+  assert.equal(store.current(a), false);
+  assert.equal(store.current(b), false);
+  assert.equal(store.current(queued), false);
+  assert.throws(() => store.bind(queued, binding.key, target), /去向/);
+
+  store.accept('a', { ...message, id: 'after' });
+  const fresh = store.pending().at(-1)!;
+  assert.throws(() => store.bind(fresh, binding.key, target), /共享/);
+  store.save({ ...spec, id: 'a', groups: [] });
+  assert.ok(store.current(b));
+  assert.equal(store.current(fresh), false);
+});
+
+test('完成或移除的任务不能继续投递给同 ID 重建的机器人', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'channel-removed-job-'));
+  const store = new Store(dir);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const credentials = { appId: 'fake', appSecret: 'fake' };
+  store.save(bot, credentials);
+  store.accept(bot.id, { ...dm, text: store.pair(bot.id).code });
+  store.accept(bot.id, { ...dm, id: 'in-flight' });
+  store.accept(bot.id, dm);
+  const [old, done] = store.pending();
+  store.finish(done);
+  assert.equal(store.current(done), false);
+  store.remove(bot.id, store.list()[0].revision);
+  store.save(bot, credentials);
+  store.accept(bot.id, { ...dm, text: store.pair(bot.id).code });
+  store.accept(bot.id, { ...dm, id: 'in-flight' });
+  assert.ok(store.current(store.pending()[0]));
+  assert.equal(store.current(old), false);
 });

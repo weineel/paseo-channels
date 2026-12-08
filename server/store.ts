@@ -3,15 +3,17 @@ import { chmodSync, closeSync, mkdirSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ActionError } from './errors.ts';
-import { channelFields } from '../shared/channel-fields.ts';
+import { channelFields, credentialIdentity } from '../shared/channel-fields.ts';
 import { connection, type Connection, type PublicConnection, type Route } from '../shared/model.ts';
-import type { Credentials, Incoming } from '../shared/channel.ts';
+import type { Credentials, Incoming, ReplyReceipt, ReplyStage } from '../shared/channel.ts';
 
 export interface BoundAgent {
   workspaceId: string;
   agentId: string;
 }
 type Binding = { key: string; previous?: BoundAgent };
+const jobColumns = `seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  bot TEXT REFERENCES bots ON DELETE CASCADE, receipt TEXT, data TEXT, UNIQUE(bot,receipt)`;
 export interface Job {
   seq: number;
   bot: string;
@@ -20,17 +22,28 @@ export interface Job {
   scope: string;
   key: string;
   title: string;
+  titleResolved?: boolean;
   target?: BoundAgent;
   started: boolean;
   notified: boolean;
+  turnId?: string;
+  replyFailures?: number;
   permission: boolean;
+  permissionRetryAt?: number;
   answer?: string;
   sentChunks?: number;
+  receipts?: Partial<Record<ReplyStage, ReplyReceipt>>;
   startedAt?: number;
   answeredAt?: number;
   failed?: boolean;
 }
-type BotRow = { spec: string; owner: string | null; hasCredentials: number; revision: string };
+type BotRow = {
+  spec: string;
+  owner: string | null;
+  hasCredentials: number;
+  revision: string;
+  lastUnconfirmed?: number;
+};
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 const identity = (route: Route) =>
   route.kind === 'agent'
@@ -80,9 +93,29 @@ export class Store {
       CREATE TABLE IF NOT EXISTS identities (bot TEXT PRIMARY KEY REFERENCES bots ON DELETE CASCADE,channel TEXT NOT NULL,remote TEXT NOT NULL,UNIQUE(channel,remote));
       CREATE TABLE IF NOT EXISTS discoveries (bot TEXT REFERENCES bots ON DELETE CASCADE,chat TEXT,sender TEXT,name TEXT,seen INTEGER,PRIMARY KEY(bot,chat,sender));
       CREATE TABLE IF NOT EXISTS bindings (bot TEXT REFERENCES bots ON DELETE CASCADE,scope TEXT,destination TEXT,key TEXT UNIQUE,target TEXT,shared INTEGER,PRIMARY KEY(bot,scope));
-      CREATE TABLE IF NOT EXISTS jobs (seq INTEGER PRIMARY KEY,bot TEXT REFERENCES bots ON DELETE CASCADE,receipt TEXT, data TEXT, UNIQUE(bot,receipt));
+      CREATE TABLE IF NOT EXISTS jobs (${jobColumns});
+      CREATE TABLE IF NOT EXISTS reply_issues (bot TEXT PRIMARY KEY REFERENCES bots ON DELETE CASCADE, last_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS deliveries (seq INTEGER PRIMARY KEY REFERENCES jobs ON DELETE CASCADE,summary TEXT NOT NULL);
     `);
+    this.migrateJobSequences();
+  }
+  private migrateJobSequences() {
+    // Dropping the legacy parent table with FK enforcement on would erase its deliveries.
+    this.db.exec('PRAGMA foreign_keys=OFF');
+    try {
+      this.atomic(() => {
+        const schema = this.db
+          .prepare("SELECT sql FROM sqlite_schema WHERE name='jobs' AND type='table'")
+          .get();
+        if (/\bAUTOINCREMENT\b/i.test(String(schema?.sql))) return;
+        this.db.exec(`CREATE TABLE jobs_with_sequence (${jobColumns});
+          INSERT INTO jobs_with_sequence(seq,bot,receipt,data) SELECT seq,bot,receipt,data FROM jobs;
+          DROP TABLE jobs;
+          ALTER TABLE jobs_with_sequence RENAME TO jobs;`);
+      });
+    } finally {
+      this.db.exec('PRAGMA foreign_keys=ON');
+    }
   }
   close() {
     this.db.close();
@@ -109,7 +142,7 @@ export class Store {
     return (
       this.db
         .prepare(
-          'SELECT spec,owner,revision,credentials IS NOT NULL AS hasCredentials FROM bots ORDER BY rowid',
+          'SELECT spec,owner,revision,credentials IS NOT NULL AS hasCredentials,(SELECT last_at FROM reply_issues WHERE bot=bots.id) AS lastUnconfirmed FROM bots ORDER BY rowid',
         )
         .all() as unknown as BotRow[]
     ).map((row) => {
@@ -117,6 +150,7 @@ export class Store {
       return {
         ...spec,
         revision: row.revision,
+        lastUnconfirmed: row.lastUnconfirmed ?? undefined,
         owner: row.owner,
         hasCredentials: !!row.hasCredentials,
         status: spec.enabled ? 'connecting' : 'disabled',
@@ -131,7 +165,7 @@ export class Store {
     input: Connection,
     credentials?: Credentials,
     expectedRevision?: string | null,
-    verifiedIdentity?: string,
+    verifiedIdentity?: { remote: string; previous?: string },
   ) {
     const config = connection.parse(input);
     const groupIds = new Set(config.groups.map((g) => g.chatId));
@@ -155,14 +189,14 @@ export class Store {
       )
         throw new Error('请填写该机器人的完整凭据。');
       if (!updated && config.enabled) throw new Error('启用连接前需录入凭据。');
-      const identityField =
-        config.channel === 'feishu' ? 'appId' : config.channel === 'dingtalk' ? 'clientId' : 'token';
+      const { kind, field: identityField } = credentialIdentity[config.channel];
       if (updated) {
         if (existing && existing[identityField] !== updated[identityField]) {
+          const previous = this.remoteIdentity(config.id) ?? verifiedIdentity?.previous;
           if (
-            identityField !== 'token' ||
+            kind !== 'rotating' ||
             !verifiedIdentity ||
-            this.remoteIdentity(config.id) !== verifiedIdentity
+            (previous ? previous !== verifiedIdentity.remote : !!old?.owner)
           )
             throw new Error('不同机器人身份请新建连接。');
         }
@@ -180,6 +214,7 @@ export class Store {
           'INSERT INTO bots(id,spec,credentials,revision) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET spec=excluded.spec,credentials=excluded.credentials,revision=excluded.revision',
         )
         .run(config.id, JSON.stringify(config), updated ? JSON.stringify(updated) : null, randomUUID());
+      if (verifiedIdentity) this.identify(config.id, config.channel, verifiedIdentity.remote);
       if (old) this.releaseChangedBindings(config);
     });
   }
@@ -286,11 +321,46 @@ export class Store {
       .all()
       .map((r) => ({ ...JSON.parse(String(r.data)), seq: Number(r.seq) }));
   }
-  current(job: Job) {
-    const row = this.row(job.bot);
-    if (!row) return false;
+  private currentRoute(job: Job): Route | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT bots.spec,bots.owner FROM jobs JOIN bots ON bots.id=jobs.bot
+        WHERE jobs.seq=? AND jobs.bot=? AND jobs.receipt=? AND jobs.data IS NOT NULL`,
+      )
+      .get(job.seq, job.bot, JSON.stringify([job.message.chatId, job.message.id])) as
+      | Pick<BotRow, 'spec' | 'owner'>
+      | undefined;
+    if (!row) return;
     const dest = destination(connection.parse(JSON.parse(row.spec)), row.owner, job.message);
-    return dest?.scope === job.scope && identity(dest.route) === identity(job.route);
+    if (dest?.scope !== job.scope || identity(dest.route) !== identity(job.route)) return;
+    if (
+      job.route.kind === 'agent' &&
+      dest.route.kind === 'agent' &&
+      dest.route.share !== job.route.share
+    )
+      return;
+    return dest.route;
+  }
+  private sharingConflict(route: Route, key: string, agentId: string) {
+    const shared = route.kind === 'agent' && route.share;
+    return this.db
+      .prepare(
+        `
+        SELECT 1 FROM bindings WHERE json_extract(target,'$.agentId')=? AND key<>?
+          AND (?=0 OR shared IS NOT 1) LIMIT 1
+      `,
+      )
+      .get(agentId, key, +shared);
+  }
+  current(job: Job) {
+    const route = this.currentRoute(job);
+    if (!route) return false;
+    if (!job.target) return true;
+    const { agentId } = job.target;
+    const binding = this.db
+      .prepare("SELECT key FROM bindings WHERE bot=? AND scope=? AND json_extract(target,'$.agentId')=?")
+      .get(job.bot, job.scope, agentId);
+    return typeof binding?.key === 'string' && !this.sharingConflict(route, binding.key, agentId);
   }
   binding(job: Job): Binding {
     const dest = identity(job.route);
@@ -307,16 +377,15 @@ export class Store {
   }
   bind(job: Job, key: string, target: BoundAgent) {
     this.atomic(() => {
-      const shared = job.route.kind === 'agent' && job.route.share;
-      for (const other of this.db
-        .prepare("SELECT key,shared FROM bindings WHERE json_extract(target,'$.agentId')=? AND key<>?")
-        .all(target.agentId, key))
-        if (!shared || !other.shared)
-          throw new ActionError('目标聊天已被其他会话使用，请为所有绑定显式开启共享。');
+      const route = this.currentRoute(job);
+      if (!route) throw new ActionError('消息去向已改变。');
+      if (this.sharingConflict(route, key, target.agentId))
+        throw new ActionError('目标聊天已被其他会话使用，请为所有绑定显式开启共享。');
+      const shared = route.kind === 'agent' && route.share;
       if (
         !this.db
-          .prepare('UPDATE bindings SET target=?,shared=? WHERE key=?')
-          .run(JSON.stringify(target), +shared, key).changes
+          .prepare('UPDATE bindings SET target=?,shared=? WHERE key=? AND bot=? AND scope=?')
+          .run(JSON.stringify(target), +shared, key, job.bot, job.scope).changes
       )
         throw new ActionError('消息去向已改变。');
       job.target = target;
@@ -324,30 +393,48 @@ export class Store {
     });
   }
   update(job: Job) {
-    this.db
+    return this.db
       .prepare('UPDATE jobs SET data=? WHERE seq=? AND data IS NOT NULL')
-      .run(JSON.stringify(job), job.seq);
+      .run(JSON.stringify(job), job.seq).changes;
   }
-  finish(job: Job, delivered = false) {
+  private recordIssue(bot: string) {
+    this.db.prepare('INSERT OR REPLACE INTO reply_issues(bot,last_at) VALUES(?,?)').run(bot, Date.now());
+  }
+  issue(job: Job) {
     this.atomic(() => {
-      if (delivered) {
-        const summary = {
-          kind: job.message.kind,
-          thread: !!job.message.threadId,
-          scope: digest(job.scope).slice(0, 12),
-          route: job.route.kind,
-          agent: job.target ? digest(job.target.agentId).slice(0, 12) : null,
-          workspace: job.target ? digest(job.target.workspaceId).slice(0, 12) : null,
-          startedAt: job.startedAt,
-          answeredAt: job.answeredAt,
-          deliveredAt: Date.now(),
-          failed: !!job.failed,
-        };
-        this.db
-          .prepare('INSERT OR REPLACE INTO deliveries(seq,summary) SELECT seq,? FROM jobs WHERE seq=?')
-          .run(JSON.stringify(summary), job.seq);
-      }
-      this.db.prepare('UPDATE jobs SET data=NULL WHERE seq=?').run(job.seq);
+      if (this.update(job)) this.recordIssue(job.bot);
+    });
+  }
+  finish(job: Job, outcome?: 'delivered' | 'unconfirmed') {
+    this.atomic(() => {
+      const completed = this.db
+        .prepare('UPDATE jobs SET data=NULL WHERE seq=? AND data IS NOT NULL')
+        .run(job.seq);
+      if (!completed.changes || !outcome) return;
+      if (outcome === 'unconfirmed') this.recordIssue(job.bot);
+      const summary = {
+        outcome,
+        turnId: job.turnId,
+        receipts: job.receipts,
+        replyTo: {
+          chatId: job.message.chatId,
+          messageId: job.message.id,
+          threadId: job.message.threadId,
+        },
+        kind: job.message.kind,
+        thread: !!job.message.threadId,
+        scope: digest(job.scope).slice(0, 12),
+        route: job.route.kind,
+        agent: job.target ? digest(job.target.agentId).slice(0, 12) : null,
+        workspace: job.target ? digest(job.target.workspaceId).slice(0, 12) : null,
+        startedAt: job.startedAt,
+        answeredAt: job.answeredAt,
+        finishedAt: Date.now(),
+        failed: !!job.failed,
+      };
+      this.db
+        .prepare('INSERT INTO deliveries(seq,summary) VALUES(?,?)')
+        .run(job.seq, JSON.stringify(summary));
     });
   }
 }

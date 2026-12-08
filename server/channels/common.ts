@@ -16,6 +16,7 @@ export function* textChunks(text: string, maxLength: number, progress?: Delivery
     if (end < text.length && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff)
       end--;
     if (index >= (progress?.sent ?? 0)) {
+      progress?.assertCurrent?.();
       yield { text: text.slice(start, end), index };
       progress?.confirm(index + 1);
     }
@@ -26,6 +27,9 @@ export function* textChunks(text: string, maxLength: number, progress?: Delivery
 
 export function digest(text: string): string {
   return createHash('sha256').update(text).digest('hex').slice(0, 24);
+}
+export function replyBatch(text: string, delivery?: Delivery): string {
+  return digest(delivery?.stage && delivery.stage !== 'answer' ? delivery.stage + '\0' + text : text);
 }
 
 export function replyKey(messageId: string, batch: string, index: number): string {

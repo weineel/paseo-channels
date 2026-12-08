@@ -93,3 +93,64 @@ test('共享 agent 按序执行，其他 agent 可并行，结果各回原消息
     'c=reply c',
   ]);
 });
+
+test('首条请求的工作区解析暂时失败时，同会话的第二条不能先执行', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'channel-resolve-order-'));
+  const store = new Store(dir);
+  let calls = 0;
+  const ran: string[] = [];
+  const adapter: ChannelAdapter = {
+    create: (_c, _r, status) => ({
+      async start() {
+        status('online');
+      },
+      async stop() {},
+      async reply() {},
+    }),
+  };
+  const bridge = new Bridge(
+    store,
+    {
+      async resolve() {
+        if (++calls === 1) throw new Error('temporary');
+        return { agentId: 'one', workspaceId: 'w' };
+      },
+      async run(_id, _key, text) {
+        ran.push(text);
+        return { text: 'ok' };
+      },
+    },
+    { feishu: adapter, dingtalk: adapter, discord: adapter, telegram: adapter },
+  );
+  t.after(async () => {
+    await bridge.stop();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  store.save(
+    {
+      id: 'bot',
+      name: 'bot',
+      channel: 'feishu',
+      enabled: true,
+      groups: [],
+      dmOverrides: [],
+      route: { kind: 'workspace', workspaceId: 'w', launch: { kind: 'profile', profileId: 'p' } },
+    },
+    { appId: 'app', appSecret: 'fake' },
+  );
+  const dm: Incoming = {
+    id: 'first',
+    kind: 'dm',
+    senderId: 'me',
+    chatId: 'me',
+    text: 'one',
+    mentioned: false,
+  };
+  store.accept('bot', { ...dm, text: store.pair('bot').code });
+  store.accept('bot', dm);
+  store.accept('bot', { ...dm, id: 'second', text: 'two' });
+  await bridge.start();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(ran, []);
+});

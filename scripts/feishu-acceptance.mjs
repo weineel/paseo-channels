@@ -2,6 +2,7 @@
 import { readFile, stat, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { createPaseoApi } from '@getpaseo/client';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +11,99 @@ import { createHostClient } from '@getpaseo/client/node';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const home = resolve(root, '.local', 'acceptance-home');
 const silent = { debug() {}, info() {}, warn() {}, error() {} };
+const slots = ['feishu-test-1', 'feishu-test-2'];
+const hash = (value) => createHash('sha256').update(value).digest('hex');
+const tag = (value) => (value ? hash(value).slice(0, 12) : null);
+async function reportDeliveries(api, list) {
+  const db = new DatabaseSync(join(home, 'plugin-data', 'paseo-channel', 'channel.sqlite'), {
+    readOnly: true,
+  });
+  const host = createPaseoApi(api);
+  try {
+    const agents = new Map();
+    for (const row of db
+      .prepare('SELECT target FROM bindings WHERE bot IN (?,?) AND target IS NOT NULL')
+      .all(...slots)) {
+      const { agentId } = JSON.parse(row.target);
+      agents.set(tag(agentId), agentId);
+    }
+    for (const bot of list.filter((bot) => slots.includes(bot.id) && bot.route?.kind === 'agent')) {
+      agents.set(tag(bot.route.agentId), bot.route.agentId);
+    }
+    const rows = db
+      .prepare(
+        'SELECT j.bot,j.receipt,d.summary FROM deliveries d JOIN jobs j ON d.seq=j.seq WHERE j.bot IN (?,?) ORDER BY d.seq',
+      )
+      .all(...slots);
+    if (!rows.length) console.log('两台测试机器人尚无已完成的业务回执。');
+    for (const row of rows) {
+      const item = JSON.parse(row.summary);
+      const expected = item.replyTo;
+      const key = 'channel-' + hash(JSON.stringify([row.bot, row.receipt]));
+      const agentId = agents.get(item.agent);
+      let timeline = '未核对',
+        markers = [];
+      if (agentId && item.turnId) {
+        const page = await host.agents
+          .ref(agentId)
+          .timeline.refetch({
+            direction: 'tail',
+            limit: 150,
+            projection: 'canonical',
+            wholeTurns: true,
+          });
+        const turn = page.entries.filter((entry) => entry.turnId === item.turnId);
+        const inputs = turn.filter((entry) => entry.item.type === 'user_message');
+        if (!page.error && inputs.length === 1 && inputs[0].item.clientMessageId === key) {
+          const answer =
+            turn.findLast((entry) => entry.item.type === 'assistant_message')?.item.text ?? '';
+          timeline = answer ? '已核对同一回合的输入和答复' : '已核对输入';
+          // Print only pre-agreed test markers. Conversation contents stay in Paseo.
+          markers = [
+            'CHANNEL-DM-42',
+            'CHANNEL-BOT-A',
+            'CHANNEL-BOT-B',
+            'CHANNEL-TOPIC-A',
+            'CHANNEL-TOPIC-B',
+          ].filter((marker) => answer.includes(marker));
+        }
+      }
+      const receipts = {};
+      for (const [stage, receipt] of Object.entries(item.receipts ?? {})) {
+        receipts[stage] = {
+          message: tag(receipt.messageId),
+          sameChat: expected?.chatId && receipt.chatId ? expected.chatId === receipt.chatId : null,
+          sameThread:
+            expected?.threadId && receipt.threadId ? expected.threadId === receipt.threadId : null,
+          parentMatches:
+            expected?.messageId && receipt.parentId ? expected.messageId === receipt.parentId : null,
+        };
+      }
+      console.log(
+        JSON.stringify({
+          slot: row.bot,
+          kind: item.kind,
+          outcome: item.outcome,
+          failed: item.failed,
+          sourceMessage: tag(expected?.messageId),
+          chat: tag(expected?.chatId),
+          thread: tag(expected?.threadId),
+          agent: item.agent,
+          workspace: item.workspace,
+          turn: tag(item.turnId),
+          startedAt: item.startedAt,
+          answeredAt: item.answeredAt,
+          timeline,
+          markers,
+          receipts,
+        }),
+      );
+    }
+  } finally {
+    db.close();
+    await host.dispose();
+  }
+}
 async function main() {
   const { listen, serverId } = JSON.parse(await readFile(join(home, 'paseo.pid'), 'utf8'));
   if (!/^127\.0\.0\.1:\d+$/.test(listen)) throw new Error('验收 daemon 未监听本机回环地址');
@@ -28,6 +122,10 @@ async function main() {
   try {
     await api.connect();
     let list = await call('connections.list', {});
+    if (process.argv[2] === 'report') {
+      await reportDeliveries(api, list);
+      return;
+    }
     if (process.argv[2] === 'cold-probe-before') {
       const id = 'disabled-restart-probe';
       const spec = {

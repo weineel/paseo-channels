@@ -12,13 +12,25 @@ export interface Incoming {
   /** Opaque reply routing data (may contain secrets). Never include in settings or logs. */
   replyData?: Record<string, string>;
 }
+export type ReplyStage = 'notice' | 'permission' | 'answer';
+export interface ReplyReceipt {
+  messageId: string;
+  parentId?: string;
+  chatId?: string;
+  threadId?: string;
+}
 export interface Delivery {
   sent: number;
+  stage?: ReplyStage;
+  assertCurrent?(): void;
+  receipt?(value: ReplyReceipt): void;
   confirm(count: number): void;
 }
 export interface Transport {
   start(): Promise<void>;
   stop(): Promise<void>;
+  /** Optional name lookup for a newly bound workspace, after durable admission. */
+  chatName?(message: Incoming): Promise<string | undefined>;
   reply(message: Incoming, text: string, delivery?: Delivery): Promise<void>;
 }
 export interface ChannelAdapter {

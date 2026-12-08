@@ -138,7 +138,10 @@ test(
       await host.resolve({ kind: 'agent', agentId: binding.agentId, share: false }, '', randomUUID()),
       binding,
     );
-    assert.deepEqual(await host.run(binding.agentId, firstId, prompt, true), answer);
+    assert.deepEqual(
+      await host.run(binding.agentId, firstId, prompt, true, { turnId: answer.turnId }),
+      answer,
+    );
     const follow = await host.run(
       binding.agentId,
       randomUUID(),

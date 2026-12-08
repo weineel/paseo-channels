@@ -36,9 +36,11 @@ export default function contribute(server: PluginServerContext) {
   );
   server.handle(branchesRpc, ({ projectId }) => host.branches(projectId));
   void bridge.start();
-  return () => {
-    const stopping = bridge.stop();
-    void host.close();
-    void stopping.finally(() => store.close());
+  return async () => {
+    try {
+      await Promise.all([bridge.stop(), host.close()]);
+    } finally {
+      store.close();
+    }
   };
 }

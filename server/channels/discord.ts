@@ -1,7 +1,7 @@
 import { loadSdk } from './sdk.ts';
 import type { Client } from 'discord.js';
 import type { ChannelAdapter, Incoming } from '../../shared/channel.ts';
-import { credential, digest, replyKey, textChunks } from './common.ts';
+import { credential, replyBatch, replyKey, textChunks } from './common.ts';
 
 interface MessageCreate {
   id: string;
@@ -137,7 +137,7 @@ export const discord: ChannelAdapter = {
       async reply(message, text, delivery) {
         if (!client || stopped) throw new Error('Discord 连接已停止');
         try {
-          const batch = digest(text);
+          const batch = replyBatch(text, delivery);
           for (const chunk of textChunks(text, 2000, delivery)) {
             await client.rest.post(`/channels/${message.chatId}/messages`, {
               body: discordReply(message, chunk.text, batch, chunk.index),

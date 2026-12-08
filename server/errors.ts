@@ -1,8 +1,10 @@
 export class ActionError extends Error {
   readonly publicMessage: string;
-  constructor(message: string) {
+  readonly turnId?: string;
+  constructor(message: string, turnId?: string) {
     super(message);
     this.name = 'ActionError';
     this.publicMessage = message;
+    this.turnId = turnId;
   }
 }

@@ -1,17 +1,26 @@
 import { setTimeout, setInterval, clearInterval, clearTimeout } from 'node:timers';
 import { ActionError } from './errors.ts';
-import type { Channel, ChannelAdapter, Credentials, Transport } from '../shared/channel.ts';
+import { credentialIdentity } from '../shared/channel-fields.ts';
+import type { Channel, ChannelAdapter, Credentials, ReplyStage, Transport } from '../shared/channel.ts';
 import type { Connection, PublicConnection, Route } from '../shared/model.ts';
 import { Store, type BoundAgent, type Job } from './store.ts';
+import type { RunOptions } from './paseo.ts';
 
 interface Host {
-  resolve(route: Route, title: string, key: string, previous?: BoundAgent): Promise<BoundAgent>;
+  resolve(
+    route: Route,
+    title: string,
+    key: string,
+    previous?: BoundAgent,
+    assertCurrent?: () => void,
+  ): Promise<BoundAgent>;
   run(
     agentId: string,
     messageId: string,
     text: string,
     recovering: boolean,
-  ): Promise<{ text: string; permission?: boolean }>;
+    options?: RunOptions,
+  ): Promise<{ text: string; turnId?: string; permission?: boolean }>;
 }
 interface Live {
   transport: Transport;
@@ -50,14 +59,17 @@ export class Bridge {
   }
   async save(c: Connection, credentials: Credentials | undefined, expectedRevision: string | null) {
     const current = this.store.credentials(c.id);
-    let identity: string | undefined;
-    if (current?.token && credentials?.token && credentials.token !== current.token) {
+    const { kind, field } = credentialIdentity[c.channel];
+    let identity: { remote: string; previous?: string } | undefined;
+    if (kind === 'rotating' && current && credentials && current[field] !== credentials[field]) {
       const identify = this.adapters[c.channel].identify;
       if (!identify) throw new Error('当前渠道无法验证新凭据对应的机器人。');
-      identity = await identify(credentials);
-      if (!this.store.remoteIdentity(c.id)) {
-        const prior = await identify(current);
-        this.store.identify(c.id, c.channel, prior);
+      identity = { remote: await identify(credentials) };
+      if (
+        !this.store.remoteIdentity(c.id) &&
+        this.store.list().find((item) => item.id === c.id)?.owner
+      ) {
+        identity.previous = await identify(current);
       }
     }
     this.store.save(c, credentials, expectedRevision, identity);
@@ -137,50 +149,33 @@ export class Bridge {
         if (this.requested && !this.stopped) this.wake();
       });
   }
-  private async dispatch() {
+  private dispatch() {
     const reserved = new Set<string>();
+    const scopes = new Set<string>();
     for (const job of this.store.pending()) {
       if (this.stopped) return;
       const live = this.live.get(job.bot);
       if (!this.store.current(job)) {
         this.store.finish(job);
+        this.waiting.delete(job.seq);
         continue;
       }
-      if (!live || live.status !== 'online') {
-        const agent =
-          job.target?.agentId ?? (job.route.kind === 'agent' ? job.route.agentId : undefined);
-        if (agent) reserved.add(agent);
-        continue;
-      }
-      if (!job.target && !job.answer && (this.waiting.get(job.seq) ?? 0) <= Date.now()) {
-        const binding = this.store.binding(job);
-        try {
-          const target = await this.host.resolve(job.route, job.title, binding.key, binding.previous);
-          if (this.stopped) return;
-          if (!this.store.current(job)) {
-            this.store.finish(job);
-            continue;
-          }
-          this.store.bind(job, binding.key, target);
-        } catch (error) {
-          if (this.stopped) return;
-          if (error instanceof ActionError) {
-            job.failed = true;
-            job.answer = error.publicMessage;
-            this.store.update(job);
-          } else this.waiting.set(job.seq, Date.now() + 5000);
-        }
-      }
+      const scope = JSON.stringify([job.bot, job.scope]);
+      if (scopes.has(scope)) continue;
+      scopes.add(scope);
+      const binding = !job.target && job.answer === undefined ? this.store.binding(job) : undefined;
+      // New workspace/project agents use the durable binding key as their host agent ID.
+      const knownAgent = job.target?.agentId ?? binding?.previous?.agentId;
       const agent =
-        job.target?.agentId ?? (job.route.kind === 'agent' ? job.route.agentId : 'pending:' + job.scope);
-      if (!job.target && !job.answer) {
-        reserved.add(agent);
-        continue;
-      }
+        knownAgent ?? (job.route.kind === 'agent' ? job.route.agentId : (binding?.key ?? scope));
       if (reserved.has(agent)) continue;
       reserved.add(agent);
+      if (!live || live.status !== 'online') continue;
       if (this.active.has(agent) || (this.waiting.get(job.seq) ?? 0) > Date.now()) continue;
-      const work = this.run(job, agent, live.transport)
+      const task = binding
+        ? this.resolve(job, binding, live.transport)
+        : this.run(job, agent, live.transport);
+      const work = task
         .catch(() => {
           this.waiting.set(job.seq, Date.now() + 15000);
         })
@@ -191,17 +186,78 @@ export class Bridge {
       this.active.set(agent, work);
     }
   }
+  private assertCurrent(job: Job) {
+    if (this.stopped || !this.store.current(job)) throw new ActionError('消息去向已改变。');
+  }
+  private async resolve(job: Job, binding: ReturnType<Store['binding']>, transport: Transport) {
+    try {
+      if (
+        !binding.previous &&
+        job.route.kind !== 'agent' &&
+        !job.message.chatName &&
+        !job.titleResolved &&
+        transport.chatName
+      ) {
+        const name = await transport.chatName(job.message).catch(() => undefined);
+        if (this.stopped) return;
+        if (!this.store.current(job)) {
+          this.store.finish(job);
+          return;
+        }
+        if (name) {
+          const bot = this.store.list().find((connection) => connection.id === job.bot);
+          if (bot) job.title = bot.name + ' · ' + name;
+        }
+        job.titleResolved = true;
+        this.store.update(job);
+      }
+      const target = await this.host.resolve(job.route, job.title, binding.key, binding.previous, () =>
+        this.assertCurrent(job),
+      );
+      if (this.stopped) return;
+      if (!this.store.current(job)) {
+        this.store.finish(job);
+        return;
+      }
+      this.store.bind(job, binding.key, target);
+    } catch (error) {
+      if (this.stopped) return;
+      if (error instanceof ActionError) {
+        job.failed = true;
+        job.answer = error.publicMessage;
+        this.store.update(job);
+      } else {
+        this.waiting.set(job.seq, Date.now() + 5000);
+      }
+    }
+  }
   private async run(job: Job, agent: string, transport: Transport) {
-    const reply = (text: string) =>
-      transport.reply(job.message, text, {
-        sent: job.sentChunks ?? 0,
-        confirm: (count) => {
-          job.sentChunks = count;
-          this.store.update(job);
-        },
-      });
+    const reply = async (text: string, stage: ReplyStage = 'answer') => {
+      try {
+        await transport.reply(job.message, text, {
+          stage,
+          assertCurrent: () => this.assertCurrent(job),
+          sent: job.sentChunks ?? 0,
+          receipt: (value) => {
+            (job.receipts ??= {})[stage] = value;
+          },
+          confirm: (count) => {
+            job.sentChunks = count;
+            this.store.update(job);
+          },
+        });
+      } catch (error) {
+        if (this.stopped) throw error;
+        job.replyFailures = (job.replyFailures ?? 0) + 1;
+        this.store.update(job);
+        if (job.replyFailures < 3) throw error;
+        return false;
+      }
+      return true;
+    };
     if (!job.notified && job.answer === undefined) {
-      await reply('已收到，正在处理。');
+      await reply('已收到，正在处理。', 'notice');
+      job.replyFailures = 0;
       job.sentChunks = 0;
       job.notified = true;
       this.store.update(job);
@@ -214,29 +270,54 @@ export class Bridge {
       this.store.update(job);
       let result;
       try {
-        result = await this.host.run(agent, job.key, job.message.text, recovering);
+        result = await this.host.run(agent, job.key, job.message.text, recovering, {
+          turnId: job.turnId,
+          onTurnKnown: (turnId) => {
+            job.turnId = turnId;
+            this.store.update(job);
+          },
+          assertCurrent: () => this.assertCurrent(job),
+        });
       } catch (error) {
         if (!(error instanceof ActionError)) throw error;
         job.failed = true;
-        result = { text: error.publicMessage };
+        result = { text: error.publicMessage, turnId: error.turnId };
       }
       if (this.stopped || !this.store.current(job)) return;
+      job.turnId = result.turnId ?? job.turnId;
       if (result.permission) {
-        if (!job.permission) {
-          await reply('这项操作需要批准，请在 Paseo 中处理。');
-          job.sentChunks = 0;
-          job.permission = true;
-          this.store.update(job);
+        if (!job.permission && (job.permissionRetryAt ?? 0) <= Date.now()) {
+          const sent = await reply('这项操作需要批准，请在 Paseo 中处理。', 'permission').catch(
+            (error) => {
+              if (this.stopped) throw error;
+              return undefined;
+            },
+          );
+          if (this.stopped || !this.store.current(job)) return;
+          if (sent) {
+            job.permission = true;
+            job.permissionRetryAt = undefined;
+            job.replyFailures = 0;
+            job.sentChunks = 0;
+          } else {
+            job.permissionRetryAt = Date.now() + (sent === false ? 60_000 : 15_000);
+          }
+          if (sent === false) this.store.issue(job);
+          else this.store.update(job);
         }
         this.waiting.set(job.seq, Date.now() + 4000);
         return;
       }
+      // A newly observed answer starts its own delivery, including on legacy jobs.
+      job.permissionRetryAt = undefined;
+      job.replyFailures = 0;
+      job.sentChunks = 0;
       job.answer = result.text;
       job.answeredAt = Date.now();
       this.store.update(job);
     }
-    await reply(job.answer || '本轮已完成。');
-    this.store.finish(job, true);
+    const confirmed = await reply(job.answer || '本轮已完成。');
+    this.store.finish(job, confirmed ? 'delivered' : 'unconfirmed');
     this.waiting.delete(job.seq);
   }
 }
