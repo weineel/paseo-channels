@@ -23,3 +23,15 @@ paseo plugin ls paseo-channel
 5. 接入第二个机器人时新建另一份连接，单独录入凭据和配对。话题内的提示和答复会发回原话题。在工作区或项目模式下可开启「每个话题独立会话」。
 
 源码仓库提供 `./scripts/save-feishu-test-config.command`，用于联调前在**本机终端**暂存两个飞书测试应用的配置。App Secret 隐藏输入，文件保存在权限受限、Git 忽略的 `.local/` 目录。只在本机联调程序中使用这些文件。日常配置使用插件设置页。
+
+工作区按「机器人名 · 群名或私聊名」命名。要让飞书返回群名，应用可申请 `im:chat:read`。读取私聊用户姓名可使用 `contact:contact.base:readonly` 加姓名字段权限 `contact:user.base:readonly`，并将测试用户纳入通讯录可见范围。平台未提供可读名称时，插件使用会话 ID。[群信息权限](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/chat/get.md) · [用户姓名字段权限](https://open.feishu.cn/document/server-docs/contact-v3/user/get.md)
+
+## 配置其他渠道
+
+每个机器人在插件设置页各建一条连接。启用后先私聊发送该连接的配对码，再添加要使用的群或频道和允许的成员。
+
+| 渠道 | 平台配置 |
+| --- | --- |
+| 钉钉 | 为企业内部应用添加机器人能力，选择 Stream 模式，发布到测试用户可用的范围。在插件中填写 Client ID 与 Client Secret。把机器人添加到目标群。使用长期会话或过期会话链接时，应用需具备相应的机器人发消息权限。[机器人文档](https://open.dingtalk.com/document/development/robot-overview) |
+| Discord | 在 Developer Portal 创建应用和 Bot，取得 Bot Token。把机器人安装到服务器，授予目标频道的查看、发送消息、读取消息历史权限。需要在线程中使用时，还需允许在线程内发送消息。私聊与显式 @ 的消息可通过标准 Gateway intents 接收。[Gateway 文档](https://docs.discord.com/developers/events/gateway#message-content-intent) |
+| Telegram | 通过 BotFather 创建机器人，复制 Bot Token。插件使用长轮询，接入前请确认该机器人没有正在使用的 webhook 或另一套轮询程序。群里用普通文字 @ 触发时，在 BotFather 关闭该机器人的群隐私模式并按提示重新入群，或使用已有群管理权限的机器人。插件只接纳指定群中获准成员对它的 @。[Telegram Bot FAQ](https://core.telegram.org/bots/faq) |
