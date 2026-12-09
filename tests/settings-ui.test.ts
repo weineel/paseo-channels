@@ -36,11 +36,14 @@ async function openSettings(
       ? `<style>body { margin: 0; }</style>
         <div data-testid="settings-detail-scroll-body" style="height: 100vh; overflow-y: auto">
           <div style="display: flex; flex-direction: column; gap: 12px; padding: 0 12px 12px">
+            <div data-testid="plugin-page-name">Paseo Channel</div>
             <div style="display: contents">${plugin}</div>
-            <section aria-label="插件详情">
-              <h2>详情</h2>
-              <dl><dt>来源</dt><dd>插件市场</dd></dl>
-            </section>
+            <div>
+              <section aria-label="插件详情">
+                <h2>详情</h2>
+                <dl><dt>来源</dt><dd>插件市场</dd></dl>
+              </section>
+            </div>
           </div>
         </div>`
       : plugin,
@@ -145,7 +148,7 @@ test('settings saves credentials write-only, validates provider options and rout
   }
 });
 
-test('editor title offers a back arrow and bottom actions stay pinned until after host details', async () => {
+test('editing a connection hides host details and keeps the back arrow and pinned bottom actions', async () => {
   const browser = await chromium.launch();
   try {
     const page = await openSettings(browser, 'legacy-feishu', 'zh-CN', { hostDetails: true });
@@ -157,9 +160,12 @@ test('editor title offers a back arrow and bottom actions stay pinned until afte
     const arrowIcon = page.locator('[data-host-icon="ArrowLeft"]');
     const headerBack = button('返回连接列表').filter({ has: arrowIcon });
     const connectionList = page.getByRole('region', { name: '机器人连接' });
+    const details = page.getByLabel('插件详情');
+    await expect(details.getByText('来源')).toBeVisible();
     await button('编辑').click();
     const title = page.getByRole('heading', { name: '已有的飞书机器人', exact: true });
     await expect(title).toBeVisible();
+    await expect(details).toBeHidden();
     await expect(headerBack).toHaveText('');
     const titleBox = await title.boundingBox();
     const arrowBox = await headerBack.boundingBox();
@@ -173,6 +179,7 @@ test('editor title offers a back arrow and bottom actions stay pinned until afte
     expect(arrowBox.y + arrowBox.height / 2).toBeCloseTo(titleBox.y + titleBox.height / 2, 0);
     await headerBack.click();
     await expect(connectionList).toBeVisible();
+    await expect(details.getByText('来源')).toBeVisible();
 
     await button('编辑').click();
     await expect(actions.getByRole('button')).toHaveText(['移除', '返回连接列表', '保存连接']);
@@ -207,13 +214,8 @@ test('editor title offers a back arrow and bottom actions stay pinned until afte
     await expect(actions.getByRole('button', { name: '保存连接' })).toBeInViewport();
 
     await scrollBody.evaluate((body) => body.scrollTo({ top: body.scrollHeight, behavior: 'instant' }));
-    const details = page.getByRole('region', { name: '插件详情' });
-    await expect(details.getByText('来源')).toBeInViewport();
+    await expect(details).toBeHidden();
     await expect(actions).toBeInViewport({ ratio: 1 });
-    const detailsAtEnd = await details.boundingBox();
-    const barAtEnd = await actions.boundingBox();
-    assert.ok(detailsAtEnd && barAtEnd);
-    expect(barAtEnd.y).toBeGreaterThanOrEqual(detailsAtEnd.y + detailsAtEnd.height);
 
     await button('移除').click();
     await expect(actions.getByRole('button')).toHaveText(['取消移除', '确认移除']);
@@ -222,12 +224,19 @@ test('editor title offers a back arrow and bottom actions stay pinned until afte
     await button('移除').click();
     await button('确认移除').click();
     await expect(button('编辑')).toHaveCount(0);
+    await expect(details.getByText('来源')).toBeVisible();
 
     await button('新建连接').click();
     await expect(actions.getByRole('button')).toHaveCount(2);
     await expect(button('移除')).toHaveCount(0);
     await expect(button('保存连接')).toBeInViewport();
     await expect(page.getByRole('heading', { name: '新建机器人连接' })).toBeVisible();
+    await scrollBody.evaluate((body) => body.scrollTo({ top: body.scrollHeight, behavior: 'instant' }));
+    await expect(details.getByText('来源')).toBeInViewport();
+    const detailsAtEnd = await details.boundingBox();
+    const barAtEnd = await actions.boundingBox();
+    assert.ok(detailsAtEnd && barAtEnd);
+    expect(barAtEnd.y).toBeGreaterThanOrEqual(detailsAtEnd.y + detailsAtEnd.height);
     await headerBack.click();
     await expect(connectionList).toBeVisible();
     assert.deepEqual(await page.pageErrors(), []);
