@@ -1,12 +1,12 @@
 {
   "name": "paseo-channels",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "lockfileVersion": 3,
   "requires": true,
   "packages": {
     "": {
       "name": "paseo-channels",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
         "@getpaseo/client": "0.19.3",
         "@larksuiteoapi/node-sdk": "^1.77.0",
