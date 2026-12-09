@@ -1,13 +1,18 @@
 import type { Channel, Credentials } from '../shared/channel.ts';
 import { channelFields } from '../shared/channel-fields.ts';
 import type { Connection, Launch, Route } from '../shared/model.ts';
+import { SettingsError } from './i18n.ts';
 
-export function readCredentials(channel: Channel, input: Credentials, allowEmpty: boolean) {
+export function readCredentials(
+  channel: Channel,
+  input: Credentials,
+  allowEmpty: boolean,
+) {
   const result: Credentials = {};
   if (allowEmpty && Object.values(input).every((value) => !value.trim())) return undefined;
   for (const field of channelFields[channel]) {
     const value = input[field.key]?.trim();
-    if (!value) throw new Error(`请填写 ${field.label}`);
+    if (!value) throw new SettingsError((t) => t('enterCredential', { field: field.label }));
     result[field.key] = value;
   }
   return result;
@@ -28,13 +33,15 @@ export function newRoute(kind: Route['kind']): Route {
 }
 
 export function normalizeConnection(value: Connection): Connection {
-  if (!value.name.trim()) throw new Error('请填写连接名称');
-  if (value.groups.some((group) => !group.chatId.trim())) throw new Error('请填写每个群的群 ID');
-  if (value.dmOverrides.some((dm) => !dm.senderId.trim())) throw new Error('请填写每个私聊的发送者 ID');
+  if (!value.name.trim()) throw new SettingsError((t) => t('enterConnectionName'));
+  if (value.groups.some((group) => !group.chatId.trim()))
+    throw new SettingsError((t) => t('enterEveryGroupId'));
+  if (value.dmOverrides.some((dm) => !dm.senderId.trim()))
+    throw new SettingsError((t) => t('enterEverySenderId'));
   const groupIds = value.groups.map((group) => group.chatId.trim());
   const dmIds = value.dmOverrides.map((dm) => dm.senderId.trim());
   if (new Set(groupIds).size !== groupIds.length || new Set(dmIds).size !== dmIds.length) {
-    throw new Error('同一个群或私聊只能配置一次');
+    throw new SettingsError((t) => t('duplicateRule'));
   }
   return {
     id: value.id,

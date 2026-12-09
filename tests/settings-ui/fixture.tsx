@@ -1,22 +1,34 @@
 import { createRoot } from 'react-dom/client';
 import { PluginRpcProvider } from '../../node_modules/@getpaseo/plugin/dist/client/rpc-context.js';
+import {
+  PluginTranslationProvider,
+  PluginTranslationRuntime,
+} from '../../node_modules/@getpaseo/plugin/dist/client/translations.js';
 import type { PluginSurfaceProps } from '@getpaseo/plugin/client';
 import { ChannelSettings } from '../../client/settings.tsx';
 import { connection, type Catalog, type PublicConnection } from '../../shared/model.ts';
 import { saveRpc, removeRpc } from '../../shared/rpc.ts';
 
 const rows = new Map<string, PublicConnection>();
-const fixture = document.getElementById('root')?.dataset.fixture;
+const root = document.getElementById('root')!;
+const fixture = root.dataset.fixture;
+const translations = new PluginTranslationRuntime({
+  getLocale: () => root.dataset.locale ?? 'zh-CN',
+  subscribe(listener) {
+    const observer = new MutationObserver(listener);
+    observer.observe(root, { attributes: true, attributeFilter: ['data-locale'] });
+    return () => observer.disconnect();
+  },
+});
 if (fixture === 'legacy-feishu' || fixture === 'route-review') {
   rows.set('legacy', {
     id: 'legacy',
     channel: 'feishu',
     name: '已有的飞书机器人',
     enabled: false,
-    groups:
-      fixture === 'legacy-feishu'
-        ? [{ chatId: 'oc_test', members: ['ou_saved'], separateThreads: false }]
-        : [],
+    groups: fixture === 'legacy-feishu'
+      ? [{ chatId: 'oc_test', members: ['ou_saved'], separateThreads: false }]
+      : [],
     dmOverrides: [],
     revision: 'legacy',
     owner: null,
@@ -79,13 +91,15 @@ async function invoke(method: string, input: unknown) {
       throw new Error('Unknown method');
   }
 }
-createRoot(document.querySelector('#root')!).render(
+createRoot(root).render(
   <PluginRpcProvider
     invoke={invoke}
     subscribe={() => {
       throw new Error('unused');
     }}
   >
-    <ChannelSettings {...({ host: { id: 'host' } } as PluginSurfaceProps)} />
+    <PluginTranslationProvider runtime={translations}>
+      <ChannelSettings {...({ host: { id: 'host' } } as PluginSurfaceProps)} />
+    </PluginTranslationProvider>
   </PluginRpcProvider>,
 );

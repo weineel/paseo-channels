@@ -7,11 +7,10 @@ import { chromium, expect, type Browser } from '@playwright/test';
 async function openSettings(
   browser: Browser,
   fixture: 'empty' | 'legacy-feishu' | 'route-review' = 'empty',
+  locale = 'zh-CN',
 ) {
   const controls = fileURLToPath(new URL('./settings-ui/host-controls.tsx', import.meta.url));
-  const client = fileURLToPath(
-    new URL('../node_modules/@getpaseo/plugin/dist/client/rpc-context.js', import.meta.url),
-  );
+  const client = fileURLToPath(new URL('./settings-ui/client.ts', import.meta.url));
   const { outputFiles } = await build({
     entryPoints: [fileURLToPath(new URL('./settings-ui/fixture.tsx', import.meta.url))],
     bundle: true,
@@ -30,10 +29,35 @@ async function openSettings(
     ],
   });
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
-  await page.setContent(`<div id="root" data-fixture="${fixture}"></div>`);
+  await page.setContent(`<div id="root" data-fixture="${fixture}" data-locale="${locale}"></div>`);
   await page.addScriptTag({ content: outputFiles[0].text });
   return page;
 }
+
+test('settings use the host language and keep the draft when it changes', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'empty', 'en');
+    await expect(page.getByRole('region', { name: 'Bot connections' })).toBeVisible();
+    await page.getByRole('button', { name: 'New connection', exact: true }).click();
+    await page.getByLabel('Connection name').fill('Engineering assistant');
+    await expect(page.getByRole('option', { name: 'Feishu', exact: true })).toHaveCount(1);
+    await expect(page.getByLabel('Acknowledgement reaction')).toHaveValue('OK');
+    await expect(page.getByLabel('Message destination', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Save connection', exact: true }).click();
+    await expect(page.getByText('Enter App ID.', { exact: true })).toBeVisible();
+    await page.locator('#root').evaluate((root) => root.setAttribute('data-locale', 'zh-CN'));
+    await expect(page.getByLabel('连接名称')).toHaveValue('Engineering assistant');
+    await expect(page.getByLabel('消息去向', { exact: true })).toBeVisible();
+    await expect(page.getByText('请填写 App ID', { exact: true })).toBeVisible();
+    await page.locator('#root').evaluate((root) => root.setAttribute('data-locale', 'fr-CA'));
+    await expect(page.getByLabel('Connection name')).toHaveValue('Engineering assistant');
+    await expect(page.getByText('Enter App ID.', { exact: true })).toBeVisible();
+    assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
 
 test('settings saves credentials write-only, validates provider options and routes topic replies per group', async () => {
   const browser = await chromium.launch();
@@ -90,7 +114,7 @@ test('settings saves credentials write-only, validates provider options and rout
     await field('消息去向').selectOption('workspace');
     await field('工作区').selectOption('w');
     await field('创建 agent 的方式').selectOption('profile');
-    await field('Agent profile').selectOption('qa');
+    await field('智能体配置文件').selectOption('qa');
     await expect(page.getByText('测试助手 Codex / Quick / Default')).toBeVisible();
     await field('启用连接').uncheck();
     await button('保存连接').click();
@@ -188,6 +212,13 @@ test('group access modes preserve members and an empty blocklist allows everyone
     await editGroup();
     await expect(field('群授权模式')).toHaveValue('blocklist');
     await expect(field('禁止调用的成员 ID')).toHaveValue('');
+    await page.locator('#root').evaluate((root) => root.setAttribute('data-locale', 'en'));
+    await expect(field('Group access mode')).toHaveValue('blocklist');
+    await expect(field('Blocked member IDs')).toBeVisible();
+    await expect(page.getByText(/Leave empty to let every group member mention the bot/)).toBeVisible();
+    await field('Group access mode').selectOption('allowlist');
+    await expect(field('Allowed member IDs')).toBeVisible();
+    await expect(page.getByText(/Only the connection owner and listed members/)).toBeVisible();
     assert.deepEqual(await page.pageErrors(), []);
   } finally {
     await browser.close();

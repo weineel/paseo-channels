@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 
 export function useResource<T>(load: (() => Promise<T>) | null, intervalMs = 0) {
   const [version, setVersion] = useState(0);
-  const [result, setResult] = useState<{ load: typeof load; data?: T; error?: string }>();
+  const [result, setResult] = useState<{ load: typeof load; data?: T; error?: true }>();
   useEffect(() => {
     if (!load) return;
     let active = true;
@@ -12,7 +12,7 @@ export function useResource<T>(load: (() => Promise<T>) | null, intervalMs = 0) 
         const data = await load!();
         if (active) setResult({ load, data });
       } catch {
-        if (active) setResult({ load, error: '读取失败，请重试。' });
+        if (active) setResult({ load, error: true });
       } finally {
         if (active && intervalMs) timer = setTimeout(fetchValue, intervalMs);
       }

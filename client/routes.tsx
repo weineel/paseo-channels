@@ -10,6 +10,7 @@ import {
 import type { Catalog, Launch, Route } from '../shared/model.ts';
 import { branchesRpc, optionsRpc } from '../shared/rpc.ts';
 import { newLaunch, newRoute } from './form.ts';
+import { useSettingsTranslation } from './i18n.ts';
 import { useResource } from './resources.ts';
 
 type Choice = { id: string; name: string };
@@ -19,7 +20,7 @@ export function Picker({
   value,
   choices,
   onChange,
-  placeholder = '请选择',
+  placeholder,
   disabled,
 }: {
   label: string;
@@ -29,12 +30,13 @@ export function Picker({
   placeholder?: string;
   disabled?: boolean;
 }) {
+  const { t } = useSettingsTranslation();
   const options = [
-    { label: placeholder, value: '' },
+    { label: placeholder ?? t('choose'), value: '' },
     ...(choices ?? []).map(({ name, id }) => ({ label: name || id, value: id })),
   ];
   if (value && !choices?.some((choice) => choice.id === value)) {
-    options.push({ label: choices ? `${value}（当前列表中不可用）` : value, value });
+    options.push({ label: choices ? t('unavailableChoice', { value }) : value, value });
   }
   return (
     <SettingsSelect
@@ -58,6 +60,7 @@ function ProviderFields({
   workspaceId?: string;
   projectId?: string;
 }) {
+  const { t } = useSettingsTranslation();
   const getOptions = useRpc(optionsRpc);
   const provider = launch.provider;
   const load = useCallback(
@@ -69,19 +72,19 @@ function ProviderFields({
   return (
     <>
       {state.error && (
-        <SettingsAction label="加载模型和模式失败" actionLabel="重试" onPress={state.refresh} />
+        <SettingsAction label={t('modelModeLoadFailed')} actionLabel={t('retry')} onPress={state.refresh} />
       )}
       <Picker
-        label="模型"
+        label={t('model')}
         choices={state.data?.models}
         value={launch.model}
         disabled={!state.data}
-        placeholder={!provider ? '先选择 Provider' : state.data ? '请选择模型' : '正在读取…'}
+        placeholder={!provider ? t('chooseProviderFirst') : state.data ? t('chooseModel') : t('loading')}
         onChange={(model) => set({ ...launch, model, thinking: undefined })}
       />
       {!!model?.thinking.length && (
         <Picker
-          label="思考强度"
+          label={t('reasoningEffort')}
           choices={model.thinking}
           value={launch.thinking ?? ''}
           onChange={(thinking) => set({ ...launch, thinking: thinking || undefined })}
@@ -89,16 +92,16 @@ function ProviderFields({
       )}
       {!!state.data?.modes.length && (
         <Picker
-          label="运行模式"
+          label={t('runMode')}
           choices={state.data.modes}
           value={launch.mode ?? ''}
-          placeholder="Provider 默认"
+          placeholder={t('providerDefault')}
           onChange={(mode) => set({ ...launch, mode: mode || undefined })}
         />
       )}
       <SettingsInput
-        label="系统提示词"
-        placeholder="可选"
+        label={t('systemPrompt')}
+        placeholder={t('optional')}
         initialValue={launch.systemPrompt}
         onChangeText={(text) => set({ ...launch, systemPrompt: text || undefined })}
       />
@@ -119,16 +122,17 @@ function LaunchFields({
   workspaceId?: string;
   projectId?: string;
 }) {
+  const { t } = useSettingsTranslation();
   const profile =
     launch.kind === 'profile' && catalog?.profiles.find((item) => item.id === launch.profileId);
   return (
     <>
       <SettingsSelect
-        label="创建 agent 的方式"
+        label={t('agentLaunchMethod')}
         value={launch.kind}
         options={[
           { value: 'provider', label: 'Provider' },
-          { value: 'profile', label: 'Agent profile' },
+          { value: 'profile', label: t('agentProfile') },
         ]}
         onValueChange={(kind) =>
           set(kind === 'provider' ? newLaunch() : { kind: 'profile', profileId: '' })
@@ -137,7 +141,7 @@ function LaunchFields({
       {launch.kind === 'profile' ? (
         <>
           <Picker
-            label="Agent profile"
+            label={t('agentProfile')}
             value={launch.profileId}
             choices={catalog?.profiles}
             onChange={(profileId) => set({ ...launch, profileId })}
@@ -168,6 +172,7 @@ function BranchField({
   route: Extract<Route, { kind: 'project' }>;
   set(value: Route): void;
 }) {
+  const { t } = useSettingsTranslation();
   const branches = useRpc(branchesRpc);
   const projectId = route.projectId;
   const load = useCallback(() => branches({ projectId }), [branches, projectId]);
@@ -176,18 +181,18 @@ function BranchField({
   return (
     <>
       <SettingsSwitch
-        label="创建独立 Git worktree"
+        label={t('separateWorktree')}
         value={worktree}
-        hint={worktree ? '新会话有独立的检出目录和分支。' : '该项目的会话使用同一份磁盘文件。'}
+        hint={worktree ? t('separateWorktreeHint') : t('sharedCheckoutHint')}
         onValueChange={(checked) => set({ ...route, baseBranch: checked ? '' : undefined })}
       />
       {worktree && (
         <>
           {state.error && (
-            <SettingsAction label="加载基准分支失败" actionLabel="重试" onPress={state.refresh} />
+            <SettingsAction label={t('branchesLoadFailed')} actionLabel={t('retry')} onPress={state.refresh} />
           )}
           <Picker
-            label="基准分支"
+            label={t('baseBranch')}
             value={route.baseBranch ?? ''}
             choices={state.data?.map((id) => ({ id, name: id }))}
             disabled={!state.data}
@@ -203,7 +208,7 @@ export function RouteFields({
   value,
   onChange,
   catalog,
-  emptyLabel = '暂不转发',
+  emptyLabel,
   required = false,
 }: {
   value?: Route;
@@ -212,32 +217,33 @@ export function RouteFields({
   emptyLabel?: string;
   required?: boolean;
 }) {
+  const { t } = useSettingsTranslation();
   const agent = value?.kind === 'agent' && catalog?.agents.find((item) => item.id === value.agentId);
   return (
     <>
       <SettingsSelect
-        label="消息去向"
+        label={t('destination')}
         value={value?.kind ?? ''}
         options={[
-          ...(required ? [] : [{ value: '', label: emptyLabel }]),
-          { value: 'agent', label: '已有 Paseo 聊天' },
-          { value: 'workspace', label: '已有工作区' },
-          { value: 'project', label: '项目 · 自动创建工作区' },
+          ...(required ? [] : [{ value: '', label: emptyLabel ?? t('noForwarding') }]),
+          { value: 'agent', label: t('existingChat') },
+          { value: 'workspace', label: t('existingWorkspace') },
+          { value: 'project', label: t('projectWithNewWorkspace') },
         ]}
         onValueChange={(kind) => onChange(kind ? newRoute(kind as Route['kind']) : undefined)}
       />
       {value?.kind === 'agent' && (
         <>
           <Picker
-            label="Paseo 聊天"
+            label={t('paseoChat')}
             value={value.agentId}
             choices={catalog?.agents}
             onChange={(agentId) => onChange({ ...value, agentId })}
           />
-          {agent && <SettingsRow label={agent.workspace || '工作区信息未提供'} hint={agent.summary} />}
+          {agent && <SettingsRow label={agent.workspace || t('workspaceMissing')} hint={agent.summary} />}
           <SettingsSwitch
-            label="允许多个 IM 会话共享"
-            hint="开启后，agent 可在回答中引用其他会话的历史。"
+            label={t('shareAgent')}
+            hint={t('shareAgentHint')}
             value={value.share}
             onValueChange={(share) => onChange({ ...value, share })}
           />
@@ -246,7 +252,7 @@ export function RouteFields({
       {value?.kind === 'workspace' && (
         <>
           <Picker
-            label="工作区"
+            label={t('workspace')}
             choices={catalog?.workspaces}
             value={value.workspaceId}
             onChange={(workspaceId) => onChange({ ...value, workspaceId })}
@@ -262,7 +268,7 @@ export function RouteFields({
       {value?.kind === 'project' && (
         <>
           <Picker
-            label="项目"
+            label={t('project')}
             choices={catalog?.projects}
             value={value.projectId}
             onChange={(projectId) => onChange({ ...value, projectId, baseBranch: undefined })}
