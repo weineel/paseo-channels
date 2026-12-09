@@ -12,9 +12,25 @@ export interface Incoming {
   /** Message creation time in Unix milliseconds, when provided by the platform. */
   sentAt?: number;
   threadId?: string;
+  rootId?: string;
   chatName?: string;
   /** Opaque reply routing data (may contain secrets). Never include in settings or logs. */
   replyData?: Record<string, string>;
+}
+export interface HistoryQuery {
+  pageToken?: string;
+  preview?: boolean;
+}
+export interface HistoryMessage {
+  id: string;
+  text: string;
+  createdAt?: number;
+  sender?: string;
+}
+export interface HistoryResult {
+  status: 'ok' | 'partial' | 'permission' | 'unavailable';
+  messages: HistoryMessage[];
+  nextPageToken?: string;
 }
 export type ReplyStage = 'notice' | 'permission' | 'answer';
 export interface ReplyReceipt {
@@ -60,6 +76,7 @@ export interface Transport {
   ): Promise<string | undefined>;
   /** Optional display name lookup for a sender, regardless of conversation kind. */
   senderName?(senderId: string): Promise<string | undefined>;
+  readHistory?(message: Incoming, query?: HistoryQuery): Promise<HistoryResult>;
   acknowledge?(
     message: Incoming,
     emoji: string,

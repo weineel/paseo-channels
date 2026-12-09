@@ -65,6 +65,59 @@ async function chooseFromPicker(page: Page, label: string, option: string, scope
   await expect(list).toBeHidden();
 }
 
+test('new Feishu connections open one application for send, receive and history permissions', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser);
+    const root = page.locator('#root');
+    await page.getByRole('button', { name: '新建连接', exact: true }).click();
+    const apply = page.getByRole('button', { name: '申请权限', exact: true });
+    await expect(apply).toBeDisabled({ timeout: 2000 });
+    await page.getByLabel('App ID', { exact: true }).fill('  cli_draft  ');
+    await page.getByLabel('App Secret', { exact: true }).fill('SYNTHETIC_SECRET');
+    await apply.click();
+    await expect(root).toHaveAttribute('data-external-url', /^https:\/\/open\.feishu\.cn\/page\/scope-apply\?/);
+    const url = new URL((await root.getAttribute('data-external-url'))!);
+    assert.deepEqual(Object.fromEntries(url.searchParams), {
+      clientID: 'cli_draft',
+      scopes: 'im:message.p2p_msg:readonly,im:message.group_msg,im:message:send_as_bot,im:message:readonly',
+    });
+    assert.equal(await root.getAttribute('data-rpc-mutations'), null);
+    await page.getByLabel('渠道', { exact: true }).selectOption('discord');
+    await expect(apply).toHaveCount(0);
+    assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('saved Feishu connections can request permissions without refilling credentials', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'feishu-private-access');
+    const root = page.locator('#root');
+    await page.getByRole('button', { name: '编辑', exact: true }).click();
+    const appId = page.getByLabel('App ID', { exact: true });
+    const appSecret = page.getByLabel('App Secret', { exact: true });
+    await expect(appId).toHaveValue('');
+    await expect(appSecret).toHaveValue('');
+    const apply = page.getByRole('button', { name: '申请权限', exact: true });
+    await expect(apply).toBeEnabled({ timeout: 2000 });
+    await apply.click();
+    await expect(root).toHaveAttribute('data-external-url', /clientID=cli_saved/);
+    await expect(appId).toHaveValue('');
+    await expect(appSecret).toHaveValue('');
+    assert.equal(await root.getAttribute('data-rpc-mutations'), null);
+
+    await appId.fill('cli_replacement');
+    await apply.click();
+    await expect(root).toHaveAttribute('data-external-url', /clientID=cli_replacement/);
+    assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
+
 test('Feishu direct message rules can choose or edit a recent sender and warn about existing chat history', async () => {
   const browser = await chromium.launch();
   try {

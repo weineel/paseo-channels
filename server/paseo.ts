@@ -26,6 +26,7 @@ type Binding = { workspaceId: string; agentId: string };
 type Page = Awaited<ReturnType<PaseoAgentHandle['timeline']['refetch']>>;
 type InspectWorkspaceRecovery = ReturnType<typeof createHostClient>['inspectWorkspaceRecovery'];
 export interface RunOptions {
+  historyContext?: string;
   turnId?: string;
   projectWorkspaceId?: string;
   includeToolDetails?: boolean;
@@ -275,6 +276,20 @@ async function readTurn(
   if (snapshot?.archivedAt) throw new RouteReviewError('聊天已归档，请重新选择消息去向。', knownTurnId);
   if (knownTurnId) throw new ActionError('未找到已保存回合对应的原消息，请在 Paseo 核对。', knownTurnId);
   return { snapshot, seen: false, turnId: undefined, text: undefined };
+}
+
+export async function ownsActiveChannelTurn(
+  agent: PaseoAgentHandle,
+  messageId: string,
+  expectedText: string,
+  knownTurnId?: string,
+) {
+  try {
+    const turn = await readTurn(agent, messageId, expectedText, false, knownTurnId);
+    return Boolean(turn.turnId && turn.snapshot?.activeTurn?.turnId === turn.turnId && !turn.snapshot.archivedAt);
+  } catch {
+    return false;
+  }
 }
 
 export class PaseoHost {
@@ -547,7 +562,15 @@ export class PaseoHost {
           this.#stop.signal.throwIfAborted();
           options.assertCurrent?.();
           options.beforeSubmit?.();
-          await agent.send(text, { messageId, activeTurnBehavior: 'queue' });
+          await agent.send(text, {
+            messageId,
+            activeTurnBehavior: 'queue',
+            ...(options.historyContext && {
+              attachments: [{
+                type: 'text', mimeType: 'text/plain', contextKind: 'chat_history', text: options.historyContext,
+              }],
+            }),
+          });
         }
         let unsettledAt: number | undefined;
         while (!this.#stop.signal.aborted) {

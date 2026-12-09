@@ -3,6 +3,7 @@ import {
   branchesRpc,
   catalogRpc,
   discoveriesRpc,
+  feishuPermissionRpc,
   listRpc,
   optionsRpc,
   pairRpc,
@@ -14,6 +15,7 @@ import { Store } from './server/store.ts';
 import { Bridge } from './server/bridge.ts';
 import { adapters } from './server/channels/index.ts';
 import { PaseoHost } from './server/paseo.ts';
+import { feishuHistoryTool } from './server/history-tool.ts';
 import { dataDirectory, paseoHome } from './server/data.ts';
 
 export default function contribute(server: PluginServerContext) {
@@ -26,6 +28,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(listRpc, () => bridge.list());
   server.handle(discoveriesRpc, ({ id, includeConfigured }) => bridge.discoveries(id, includeConfigured));
   server.handle(recentSendersRpc, ({ id, includeNames }) => bridge.recentSenders(id, includeNames));
+  server.handle(feishuPermissionRpc, ({ id }) => ({ url: bridge.feishuPermissionUrl(id) }));
   server.handle(pairRpc, ({ id }) => store.pair(id));
   server.handle(saveRpc, async (input) => ({
     connection: await bridge.save(input.connection, input.credentials, input.expectedRevision),
@@ -39,11 +42,18 @@ export default function contribute(server: PluginServerContext) {
     host.options(provider, workspaceId, projectId),
   );
   server.handle(branchesRpc, ({ projectId }) => host.branches(projectId));
+  const historyTool = feishuHistoryTool(bridge);
+  const removeOpenHook = server.addHook('agent.open.before', async ({ request }) => {
+    if (request.purpose === 'interactive' && !request.background) {
+      return { ...request, tools: [...request.tools, historyTool] };
+    }
+  });
   const removeTurnHook = server.addHook('agent.turn.after', async ({ agent, turnId, outcome }) => {
     if (turnId && outcome.kind === 'canceled') store.recordCanceled(agent.id, turnId);
   });
   void bridge.start();
   return async () => {
+    removeOpenHook();
     removeTurnHook();
     try {
       await Promise.all([bridge.stop(), host.close()]);

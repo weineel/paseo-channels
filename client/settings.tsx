@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { useRpc, type PluginSurfaceProps } from '@getpaseo/plugin/client';
+import { openExternalUrl, useRpc, type PluginSurfaceProps } from '@getpaseo/plugin/client';
 import {
   copyText,
   Icon,
@@ -13,10 +13,12 @@ import {
 } from '@getpaseo/plugin/client/ui';
 import { channelFields } from '../shared/channel-fields.ts';
 import type { Channel, Credentials } from '../shared/channel.ts';
+import { feishuPermissionUrl } from '../shared/feishu-permissions.ts';
 import type { Catalog, Connection, Options, PublicConnection, Route } from '../shared/model.ts';
 import {
   branchesRpc,
   catalogRpc,
+  feishuPermissionRpc,
   listRpc,
   optionsRpc,
   pairRpc,
@@ -263,6 +265,7 @@ function ConnectionEditor({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [editingRule, setEditingRule] = useState(false);
   const [error, setError] = useState<SettingsError>();
+  const [permissionFailed, setPermissionFailed] = useState(false);
   const [pairing, setPairing] = useState(initialPairing);
   const save = useRpc(saveRpc),
     remove = useRpc(removeRpc),
@@ -270,7 +273,10 @@ function ConnectionEditor({
     getCatalog = useRpc(catalogRpc);
   const getOptions = useRpc(optionsRpc),
     getBranches = useRpc(branchesRpc);
+  const getFeishuPermissionUrl = useRpc(feishuPermissionRpc);
   const catalog = useResource(useCallback(() => getCatalog({}), [getCatalog]));
+  const appId = credentials.appId?.trim();
+  const canRequestPermissions = Boolean(appId || current?.hasCredentials);
   const needsPrivateAccessReview = current?.channel === 'feishu' && !!current.owner && !current.feishuPrivateAccess;
   const privateAccessConfirmed = needsPrivateAccessReview && confirmedPrivateDraft === draft;
   const platformPrivateAccess = draft.channel === 'feishu' && (!current || current.feishuPrivateAccess === 'platform');
@@ -332,6 +338,20 @@ function ConnectionEditor({
     }
   }
 
+  async function requestFeishuPermissions() {
+    setPermissionFailed(false);
+    try {
+      if (appId) {
+        await openExternalUrl(feishuPermissionUrl(appId));
+      } else if (current?.hasCredentials) {
+        const { url } = await getFeishuPermissionUrl({ id: current.id });
+        await openExternalUrl(url);
+      }
+    } catch {
+      setPermissionFailed(true);
+    }
+  }
+
   async function submit(action: 'save' | 'remove' | 'pair') {
     if (busyRef.current || (action === 'pair' && (!canPair || editingRule || confirmDelete))) return;
     busyRef.current = true;
@@ -388,6 +408,7 @@ function ConnectionEditor({
             disabled={Boolean(current)}
             onValueChange={(channel) => {
               setCredentials({});
+              setPermissionFailed(false);
               setDraft({ ...draft, channel });
             }}
           />
@@ -417,10 +438,21 @@ function ConnectionEditor({
             configured={Boolean(current?.hasCredentials)}
             onChange={(key, value) => {
               setConfirmedPrivateDraft(undefined);
+              if (key === 'appId') setPermissionFailed(false);
               setCredentials((previous) => ({ ...previous, [key]: value }));
             }}
             surface={surface}
           />
+          {draft.channel === 'feishu' && (
+            <SettingsAction
+              label={t('feishuPermissions')}
+              hint={t(canRequestPermissions ? 'feishuPermissionsHint' : 'feishuPermissionsAppId')}
+              actionLabel={t('requestFeishuPermissions')}
+              error={permissionFailed ? t('feishuPermissionsFailed') : undefined}
+              disabled={busy || !canRequestPermissions}
+              onPress={() => void requestFeishuPermissions()}
+            />
+          )}
           <Pairing
             bot={current}
             hint={pairingHint}

@@ -4,6 +4,7 @@ import type { Client, HttpInstance, WSClient } from '@larksuiteoapi/node-sdk';
 import type { ChannelAdapter, Incoming, ProgressView } from '../../shared/channel.ts';
 import type { ConnectionError } from '../../shared/model.ts';
 import { credential, diagnosticCodes, replyBatch, replyKey, textChunks } from './common.ts';
+import { readFeishuHistory } from './feishu-history.ts';
 
 interface FeishuEvent {
   sender: { sender_type: string; sender_id?: { open_id?: string } };
@@ -15,6 +16,7 @@ interface FeishuEvent {
     create_time?: string;
     content: string;
     thread_id?: string;
+    root_id?: string;
     mentions?: { key: string; name: string; id: { open_id?: string } }[];
   };
 }
@@ -72,6 +74,7 @@ export function feishuMessage({ sender, message }: FeishuEvent, ownId: string): 
     text,
     ...(Number.isSafeInteger(sentAt) && sentAt > 0 ? { sentAt } : {}),
     threadId: message.thread_id,
+    ...(message.thread_id && message.root_id ? { rootId: message.root_id } : {}),
   };
 }
 
@@ -336,6 +339,20 @@ export const feishu: ChannelAdapter = {
       },
       senderName(senderId) {
         return lookupName(senderNameUrl(senderId), true);
+      },
+      async readHistory(message, query) {
+        if (!client || stopped) return { messages: [], status: 'unavailable' };
+        const result = await readFeishuHistory(client, message, query);
+        if (stopped) return { messages: [], status: 'unavailable' };
+        const senders = [...new Set(result.messages.map(({ sender }) => sender).reverse())];
+        const displayNames = new Map(await Promise.all(senders.map(async (sender) => [
+          sender, sender?.startsWith('ou_') ? await lookupName(senderNameUrl(sender), true) : undefined,
+        ] as const)));
+        if (stopped) return { messages: [], status: 'unavailable' };
+        return {
+          ...result,
+          messages: result.messages.map((entry) => ({ ...entry, sender: displayNames.get(entry.sender) ?? entry.sender })),
+        };
       },
       async acknowledge(message, emoji, assertCurrent) {
         if (!client || stopped) throw new Error('飞书连接已停止');

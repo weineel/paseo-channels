@@ -1,7 +1,10 @@
 import { setTimeout, setInterval, clearInterval, clearTimeout } from 'node:timers';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { ActionError, ArchivedProjectWorkspaceError, CanceledTurnError, ReactionRejectedError, RouteReviewError } from './errors.ts';
 import { RunProgress } from './progress.ts';
+import { feishuHistoryContext, formatHistory, type HistoryToolResult } from './history-context.ts';
 import { credentialIdentity } from '../shared/channel-fields.ts';
+import { feishuPermissionUrl as makeFeishuPermissionUrl } from '../shared/feishu-permissions.ts';
 import type { Channel, ChannelAdapter, Credentials, ReplyStage, Transport } from '../shared/channel.ts';
 import {
   defaultFeishuReceiptEmoji,
@@ -55,6 +58,58 @@ export class Bridge {
 
   list(): PublicConnection[] {
     return this.store.list().map((c) => this.liveConnection(c));
+  }
+  feishuPermissionUrl(id: string) {
+    const connection = this.store.list().find((item) => item.id === id);
+    if (connection?.channel !== 'feishu') return '';
+    const appId = this.store.credentials(id)?.appId;
+    return appId ? makeFeishuPermissionUrl(appId) : '';
+  }
+  private historyCursorSignature(secret: string, encoded: string) {
+    return createHmac('sha256', secret).update(encoded).digest();
+  }
+  private decodeHistoryCursor(secret: string, cursor: string) {
+    const [encoded, signature, rest] = cursor.split('.');
+    if (!encoded || !signature || rest !== undefined) return;
+    const provided = Buffer.from(signature, 'base64url');
+    const expected = this.historyCursorSignature(secret, encoded);
+    if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) return;
+    return Buffer.from(encoded, 'base64url').toString('utf8');
+  }
+  async readFeishuHistory(
+    agentId: string,
+    key: string,
+    ownsActiveTurn: (job: Job) => Promise<boolean>,
+    cursor?: string,
+    signal?: AbortSignal,
+  ): Promise<HistoryToolResult> {
+    const outsideTurn: HistoryToolResult = { status: 'outside_turn', messages: [] };
+    if (this.stopped || signal?.aborted) return outsideTurn;
+    const job = this.store.pendingHistoryJob(agentId, key);
+    if (!job?.history) return outsideTurn;
+    const { cursorKey } = job.history;
+    const live = this.live.get(job.bot);
+    const transport = live?.transport;
+    if (!transport?.readHistory) return { status: 'unavailable', messages: [] };
+    const current = () => !this.stopped && !signal?.aborted && this.live.get(job.bot) === live &&
+      this.store.pendingHistoryJob(agentId, key) !== undefined;
+    if (!(await ownsActiveTurn(job)) || !current()) return outsideTurn;
+    if (!this.store.canReadFeishuHistory(job, agentId)) return { status: 'shared_agent', messages: [] };
+    const pageToken = cursor === undefined ? undefined : this.decodeHistoryCursor(cursorKey, cursor);
+    if (cursor !== undefined && !pageToken) return { status: 'invalid_page', messages: [] };
+    const result = await transport.readHistory(job.message, { pageToken }).catch(() => ({
+      status: 'unavailable' as const, messages: [], nextPageToken: undefined,
+    }));
+    if (!current() || !(await ownsActiveTurn(job)) || !current()) return outsideTurn;
+    if (!this.store.canReadFeishuHistory(job, agentId) ||
+      (result.messages.length && !this.store.claimFeishuHistory(job, agentId))) {
+      return { status: 'shared_agent', messages: [] };
+    }
+    const encoded = result.nextPageToken && Buffer.from(result.nextPageToken).toString('base64url');
+    return {
+      ...formatHistory(result),
+      ...(encoded && { nextPageToken: `${encoded}.${this.historyCursorSignature(cursorKey, encoded).toString('base64url')}` }),
+    };
   }
   async discoveries(id: string, includeConfigured = false) {
     if (this.stopped) return [];
@@ -305,7 +360,7 @@ export class Bridge {
         this.store.finish(job);
         return;
       }
-      this.store.bind(job, binding.key, target);
+      this.store.bind(job, binding.key, target, { readFeishuHistory: Boolean(transport.readHistory) });
     } catch (error) {
       if (this.stopped) return;
       if (error instanceof ArchivedProjectWorkspaceError) {
@@ -363,6 +418,24 @@ export class Bridge {
       if (job.cleanupAttempts < 3) throw failure.reason;
       console.warn('[paseo-channel] could not finalize all Feishu receipts');
     }
+  }
+  private async prepareFeishuHistory(job: Job, agent: string, transport: Transport) {
+    if (job.history || job.started || !transport.readHistory) return;
+    const canRead = this.store.canReadFeishuHistory(job, agent);
+    const preview = canRead && job.message.threadId
+      ? await transport.readHistory(job.message, { preview: true }).catch(() => ({
+          status: 'unavailable' as const, messages: [],
+        }))
+      : undefined;
+    this.assertCurrent(job);
+    if (this.live.get(job.bot)?.transport !== transport) throw new Error('飞书连接已更新，需要重新准备历史。');
+    const allowed = this.store.canReadFeishuHistory(job, agent);
+    job.history = {
+      context: feishuHistoryContext(job.message, job.key, allowed, allowed ? preview : undefined),
+      hasMessages: allowed && Boolean(preview?.messages.length),
+      cursorKey: randomBytes(32).toString('base64url'),
+    };
+    this.store.update(job);
   }
   private async run(job: Job, agent: string, transport: Transport) {
     if (!job.feedback) {
@@ -426,11 +499,16 @@ export class Bridge {
       let result;
       let needsRouteReview = false;
       try {
+        if (settings.channel === 'feishu') await this.prepareFeishuHistory(job, agent, transport);
         result = await this.host.run(agent, job.key, job.message.text, recovering, {
+          historyContext: job.history?.context,
           turnId: job.turnId,
           projectWorkspaceId: job.route.kind === 'project' ? job.target?.workspaceId : undefined,
           beforeSubmit: () => {
             if (job.started) return;
+            if (job.history?.hasMessages && !this.store.claimFeishuHistory(job, agent)) {
+              throw new RouteReviewError('当前聊天的飞书历史来源已改变，请选择独立聊天。');
+            }
             job.started = true;
             job.startedAt = Date.now();
             this.store.update(job);

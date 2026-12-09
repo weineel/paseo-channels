@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, mkdirSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { ActionError } from './errors.ts';
+import { ActionError, RouteReviewError } from './errors.ts';
 import { channelFields, credentialIdentity } from '../shared/channel-fields.ts';
 import { connection, type Connection, type PublicConnection, type Route } from '../shared/model.ts';
 import type { Credentials, Incoming, ReplyReceipt, ReplyStage } from '../shared/channel.ts';
@@ -43,6 +43,7 @@ export interface Job {
   failed?: boolean;
   canceled?: boolean;
   progress?: JobProgress;
+  history?: { context: string; hasMessages: boolean; cursorKey: string };
   answerDelivered?: boolean;
   cleanupAttempts?: number;
   completionRejected?: boolean;
@@ -122,6 +123,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS discoveries (bot TEXT REFERENCES bots ON DELETE CASCADE,chat TEXT,sender TEXT,name TEXT,seen INTEGER,PRIMARY KEY(bot,chat,sender));
       CREATE TABLE IF NOT EXISTS recent_senders (bot TEXT NOT NULL REFERENCES bots ON DELETE CASCADE,sender TEXT NOT NULL,seen INTEGER NOT NULL,PRIMARY KEY(bot,sender));
       CREATE TABLE IF NOT EXISTS bindings (bot TEXT REFERENCES bots ON DELETE CASCADE,scope TEXT,destination TEXT,key TEXT UNIQUE,target TEXT,shared INTEGER,PRIMARY KEY(bot,scope));
+      CREATE TABLE IF NOT EXISTS feishu_history_bindings (binding_key TEXT PRIMARY KEY REFERENCES bindings(key) ON DELETE CASCADE,source TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS feishu_history_sources (agent TEXT PRIMARY KEY,source TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS route_issues (binding_key TEXT PRIMARY KEY REFERENCES bindings(key) ON DELETE CASCADE);
       CREATE TABLE IF NOT EXISTS rebuild_notices (binding_key TEXT PRIMARY KEY REFERENCES bindings(key) ON DELETE CASCADE);
       CREATE TABLE IF NOT EXISTS jobs (${jobColumns});
@@ -463,6 +466,15 @@ export class Store {
       .all()
       .map((r) => ({ ...JSON.parse(String(r.data)), seq: Number(r.seq) }));
   }
+  pendingHistoryJob(agentId: string, key: string): Job | undefined {
+    const rows = this.db.prepare(`SELECT seq,data FROM jobs WHERE
+      json_extract(data,'$.target.agentId')=? AND json_extract(data,'$.key')=? AND
+      json_extract(data,'$.started')=1 AND json_extract(data,'$.answer') IS NULL LIMIT 2`)
+      .all(agentId, key);
+    if (rows.length !== 1) return;
+    const job: Job = { ...JSON.parse(String(rows[0].data)), seq: Number(rows[0].seq) };
+    if (this.current(job)) return job;
+  }
   private currentRoute(job: Job): Route | undefined {
     const row = this.db
       .prepare(
@@ -494,6 +506,48 @@ export class Store {
       )
       .get(agentId, key, +shared);
   }
+  private historySource(job: Job) {
+    const appId = this.credentials(job.bot)?.appId;
+    if (!appId) return;
+    const who = job.message.kind === 'dm' ? job.message.senderId : job.message.chatId;
+    return digest(JSON.stringify([job.bot, appId, job.message.kind, who, job.message.chatId]));
+  }
+  private recordedHistorySource(agentId: string) {
+    return this.db.prepare('SELECT source FROM feishu_history_sources WHERE agent=?').get(agentId)?.source;
+  }
+  private historyConflict(job: Job, agentId: string) {
+    const source = this.historySource(job) ?? '';
+    const recorded = this.recordedHistorySource(agentId);
+    return (recorded !== undefined && recorded !== source) || Boolean(this.db.prepare(`
+      SELECT 1 FROM feishu_history_bindings JOIN bindings ON bindings.key=binding_key
+      WHERE json_extract(target,'$.agentId')=? AND source<>? LIMIT 1
+    `).get(agentId, source));
+  }
+  private otherSourceBinding(job: Job, agentId: string) {
+    const { kind, chatId, senderId } = job.message;
+    const who = kind === 'group' ? chatId : senderId;
+    return this.db.prepare(`SELECT 1 FROM bindings
+      WHERE json_extract(target,'$.agentId')=? AND
+      (bot<>? OR json_extract(scope,'$[0]')<>? OR json_extract(scope,'$[1]')<>?) LIMIT 1`)
+      .get(agentId, job.bot, kind, who);
+  }
+  private availableHistorySource(job: Job, agentId: string) {
+    if (job.target?.agentId !== agentId || !this.current(job) || this.otherSourceBinding(job, agentId)) return;
+    return this.historySource(job);
+  }
+  canReadFeishuHistory(job: Job, agentId: string) {
+    return this.availableHistorySource(job, agentId) !== undefined;
+  }
+  claimFeishuHistory(job: Job, agentId: string) {
+    return this.atomic(() => {
+      const source = this.availableHistorySource(job, agentId);
+      if (!source) return false;
+      // The association outlives routing and credentials because the agent keeps the conversation.
+      this.db.prepare('INSERT OR IGNORE INTO feishu_history_sources(agent,source) VALUES(?,?)')
+        .run(agentId, source);
+      return true;
+    });
+  }
   current(job: Job) {
     const route = this.currentRoute(job);
     if (!route) return false;
@@ -502,7 +556,8 @@ export class Store {
     const binding = this.db
       .prepare("SELECT key FROM bindings WHERE bot=? AND scope=? AND json_extract(target,'$.agentId')=?")
       .get(job.bot, job.scope, agentId);
-    return typeof binding?.key === 'string' && !this.sharingConflict(route, binding.key, agentId);
+    return typeof binding?.key === 'string' && !this.historyConflict(job, agentId) &&
+      !this.sharingConflict(route, binding.key, agentId);
   }
   binding(job: Job): Binding {
     const dest = identity(job.route);
@@ -548,7 +603,7 @@ export class Store {
         .run(job.bot, job.scope, identity(route), key);
       if (previous.flagged) this.db.prepare('INSERT INTO route_issues(binding_key) VALUES(?)').run(key);
       this.db.prepare('INSERT INTO rebuild_notices(binding_key) VALUES(?)').run(key);
-      this.update({ ...job, route, target: undefined });
+      this.update({ ...job, route, target: undefined, history: undefined });
       return true;
     });
   }
@@ -560,10 +615,17 @@ export class Store {
       .get(job.bot, job.scope, job.target.agentId)?.binding_key;
     if (typeof notice === 'string') return notice;
   }
-  bind(job: Job, key: string, target: BoundAgent) {
+  bind(job: Job, key: string, target: BoundAgent, options?: { readFeishuHistory: boolean }) {
     this.atomic(() => {
       const route = this.currentRoute(job);
       if (!route) throw new ActionError('消息去向已改变。');
+      const source = options?.readFeishuHistory ? this.historySource(job) : undefined;
+      const elsewhere = source && this.otherSourceBinding(job, target.agentId);
+      const existing = elsewhere && this.db.prepare(
+        "SELECT 1 FROM bindings WHERE key=? AND json_extract(target,'$.agentId')=?",
+      ).get(key, target.agentId);
+      if (this.historyConflict(job, target.agentId) || (elsewhere && !existing))
+        throw new RouteReviewError('该聊天已用于其他会话的飞书历史，请选择独立聊天。');
       if (this.sharingConflict(route, key, target.agentId))
         throw new ActionError('目标聊天已被其他会话使用，请为所有绑定显式开启共享。');
       const shared = route.kind === 'agent' && route.share;
@@ -573,6 +635,8 @@ export class Store {
           .run(JSON.stringify(target), +shared, key, job.bot, job.scope).changes
       )
         throw new ActionError('消息去向已改变。');
+      if (source && !elsewhere)
+        this.db.prepare('INSERT OR IGNORE INTO feishu_history_bindings(binding_key,source) VALUES(?,?)').run(key, source);
       this.db.prepare('DELETE FROM route_issues WHERE binding_key=?').run(key);
       job.target = target;
       this.update(job);

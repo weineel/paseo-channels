@@ -27,6 +27,11 @@ export const pairRpc = defineRpc({
   input: byId,
   output: z.object({ code: z.string(), expiresAt: z.number() }),
 });
+export const feishuPermissionRpc = defineRpc({
+  name: 'connections.feishu-permissions',
+  input: byId,
+  output: z.object({ url: z.url() }),
+});
 export const catalogRpc = defineRpc({ name: 'paseo.catalog', input: empty, output: catalog });
 export const optionsRpc = defineRpc({
   name: 'paseo.options',
