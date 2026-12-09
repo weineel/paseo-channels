@@ -122,10 +122,7 @@ test('群黑名单仅排除名单中的调用者，旧规则仍按白名单处�
   store = new Store(dir);
   assert.equal(store.list()[0].groups[0].accessMode, 'blocklist');
   assert.equal(store.accept(bot.id, { ...msg, id: 'still-blocked' }), undefined);
-  assert.equal(
-    store.accept(bot.id, { ...msg, id: 'someone-else', senderId: 'another-member' }),
-    'queued',
-  );
+  assert.equal(store.accept(bot.id, { ...msg, id: 'someone-else', senderId: 'another-member' }), 'queued');
 });
 
 test('配对码限时且限连接，已用的配对码无法转移所有者', (t) => {
