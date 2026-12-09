@@ -1,7 +1,7 @@
 import { loadSdk } from './sdk.ts';
 import type { Client, InteractionReplyOptions } from 'discord.js';
 import type { ChannelAdapter, Incoming } from '../../shared/channel.ts';
-import { credential, replyBatch, replyKey, textChunks } from './common.ts';
+import { credential, diagnosticCodes, replyBatch, replyKey, textChunks } from './common.ts';
 
 const progressButtonPrefix = 'paseo:progress:';
 
@@ -70,10 +70,12 @@ export const discord: ChannelAdapter = {
     return {
       async start() {
         status('connecting');
+        let stage: 'sdk' | 'socket' = 'sdk';
         try {
           const { Client, GatewayIntentBits, Events, MessageFlags } =
             loadSdk<typeof import('discord.js')>('discord.js');
           if (stopped) return;
+          stage = 'socket';
           const gateway = new Client({
             intents: [
               GatewayIntentBits.Guilds,
@@ -89,7 +91,7 @@ export const discord: ChannelAdapter = {
               botId = id;
             } catch {
               stopped = true;
-              status('error');
+              status('error', { stage: 'identity', codes: [] });
               void gateway.destroy().catch(() => {});
             }
           }
@@ -103,11 +105,11 @@ export const discord: ChannelAdapter = {
           gateway.on(Events.ShardReconnecting, () => {
             if (!stopped) status('connecting');
           });
-          gateway.on(Events.Error, () => {
-            if (!stopped) status('error');
+          gateway.on(Events.Error, (error) => {
+            if (!stopped) status('error', { stage: 'socket', codes: diagnosticCodes(error) });
           });
-          gateway.on(Events.ShardError, () => {
-            if (!stopped) status('error');
+          gateway.on(Events.ShardError, (error) => {
+            if (!stopped) status('error', { stage: 'socket', codes: diagnosticCodes(error) });
           });
           gateway.on(Events.InteractionCreate, async (interaction) => {
             if (
@@ -145,13 +147,14 @@ export const discord: ChannelAdapter = {
             const channel = gateway.channels.cache.get(msg.chatId);
             if (channel && 'name' in channel && channel.name) msg.chatName = channel.name;
             void receive(msg).catch(() => {
-              if (!stopped) status('error');
+              if (!stopped) status('error', { stage: 'messages', codes: [] });
             });
           });
           await gateway.login(token);
-        } catch {
+        } catch (error) {
           if (!stopped) {
-            status('error');
+            const codes = diagnosticCodes(error);
+            status('error', { stage: codes.includes('TokenInvalid') ? 'identity' : stage, codes });
             throw new Error('Discord 连接失败，请检查机器人令牌和网络');
           }
         }

@@ -15,7 +15,7 @@ export const saveRpc = defineRpc({
     expectedRevision: z.string().nullable(),
     credentials: z.record(z.string(), z.string()).optional(),
   }),
-  output: empty,
+  output: z.object({ connection: publicConnection.optional() }),
 });
 export const removeRpc = defineRpc({
   name: 'connections.remove',

@@ -26,7 +26,7 @@ import {
 import { ConnectionActions } from './connection-actions.tsx';
 import { FeedbackSettings } from './feedback.tsx';
 import { normalizeConnection, readCredentials } from './form.ts';
-import { SettingsError, useSettingsTranslation } from './i18n.ts';
+import { SettingsError, useSettingsTranslation, type SettingsTranslator } from './i18n.ts';
 import { useResource } from './resources.ts';
 import { RouteFields } from './routes.tsx';
 import { Rules } from './rules.tsx';
@@ -37,7 +37,24 @@ const statusMessages = {
   online: 'statusOnline',
   error: 'statusError',
 } as const;
+const connectionErrorMessages = {
+  sdk: 'connectionSdkError',
+  identity: 'connectionIdentityError',
+  socket: 'connectionSocketError',
+  polling: 'connectionPollingError',
+  messages: 'connectionMessagesError',
+  startup: 'connectionStartupError',
+} as const;
 const channels = Object.keys(channelFields) as Channel[];
+
+function connectionErrorText(bot: PublicConnection, t: SettingsTranslator) {
+  if (bot.status !== 'error' || !bot.connectionError) return undefined;
+  const { stage, codes } = bot.connectionError;
+  const description = t(connectionErrorMessages[stage], { channel: t(bot.channel) });
+  return codes.length
+    ? `${description} ${t('connectionErrorCodes', { codes: codes.join(', ') })}`
+    : description;
+}
 
 function createConnection(): Connection {
   // A local form identifier, independent of the platform's bot identity.
@@ -100,7 +117,7 @@ async function validateRoute(
     throw new SettingsError((t) => t('chooseAvailableMode'));
 }
 
-function Pairing({ bot }: { bot: PublicConnection }) {
+function Pairing({ bot }: { bot?: PublicConnection }) {
   const { t, locale } = useSettingsTranslation();
   const pair = useRpc(pairRpc);
   const [ticket, setTicket] = useState<{ code: string; expiresAt: number }>();
@@ -112,6 +129,7 @@ function Pairing({ bot }: { bot: PublicConnection }) {
     return () => clearTimeout(timer);
   }, [ticket]);
   async function generate() {
+    if (!bot) return;
     setPending(true);
     setError(undefined);
     setTicket(undefined);
@@ -123,14 +141,15 @@ function Pairing({ bot }: { bot: PublicConnection }) {
       setPending(false);
     }
   }
-  if (bot.owner) return <SettingsRow label={t('pairedOwner')} hint={bot.owner} />;
+  if (bot?.owner) return <SettingsRow label={t('pairedOwner')} hint={bot.owner} />;
+  const canPair = bot?.enabled && bot.hasCredentials;
   return (
     <>
       <SettingsAction
         label={t('pairOwner')}
-        hint={t('pairOwnerHint')}
+        hint={t(canPair ? 'pairOwnerHint' : 'pairAfterSave')}
         actionLabel={ticket ? t('regenerateCode') : t('generateCode')}
-        disabled={pending || !bot.enabled || !bot.hasCredentials}
+        disabled={pending || !canPair}
         onPress={() => void generate()}
       />
       {ticket && (
@@ -153,6 +172,7 @@ function ConnectionSection({
   backLabel,
   onBack,
   busy,
+  revealPairing,
   surface,
   children,
 }: {
@@ -160,15 +180,20 @@ function ConnectionSection({
   backLabel: string;
   onBack(): void;
   busy: boolean;
+  revealPairing?: boolean;
   surface: PluginSurfaceProps;
   children: ReactNode;
 }) {
+  const section = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (revealPairing) section.current?.scrollIntoView({ block: 'start' });
+  }, [revealPairing]);
   if (surface.layout.platform !== 'web') {
     return <SettingsSection title={title}>{children}</SettingsSection>;
   }
   const { colors } = surface.theme;
   return (
-    <section aria-label={title} style={{ marginBottom: 24 }}>
+    <section ref={section} aria-label={title} style={{ marginBottom: 24 }}>
       <header style={{ display: 'flex', alignItems: 'center', marginBottom: 8 }}>
         <button
           type="button"
@@ -206,6 +231,7 @@ function ConnectionEditor({
   initial,
   current,
   revision,
+  revealPairing,
   close,
   onSaved,
   surface,
@@ -213,8 +239,9 @@ function ConnectionEditor({
   initial: Connection;
   current?: PublicConnection;
   revision?: string;
+  revealPairing?: boolean;
   close(): void;
-  onSaved(): void;
+  onSaved(created?: PublicConnection): void;
   surface: PluginSurfaceProps;
 }) {
   const { t, locale } = useSettingsTranslation();
@@ -237,6 +264,7 @@ function ConnectionEditor({
     setBusy(true);
     setError(undefined);
     try {
+      let created: PublicConnection | undefined;
       if (action === 'remove') {
         if (!revision) return;
         await remove({ id: initial.id, expectedRevision: revision });
@@ -266,14 +294,15 @@ function ConnectionEditor({
           if (route && route !== previous)
             await validateRoute(route, catalog.data, getOptions, getBranches);
         }
-        await save({
+        const saved = await save({
           connection,
           expectedRevision: revision ?? null,
           ...(replacement ? { credentials: replacement } : {}),
         });
+        if (!revision) created = saved.connection;
       }
       setCredentials({});
-      onSaved();
+      onSaved(created);
     } catch (reason) {
       if (reason instanceof SettingsError) {
         setError(reason);
@@ -295,6 +324,7 @@ function ConnectionEditor({
         backLabel={t('returnToList')}
         onBack={close}
         busy={busy}
+        revealPairing={revealPairing}
         surface={surface}
       >
         <SettingsCard>
@@ -317,10 +347,11 @@ function ConnectionEditor({
           <SettingsSwitch
             label={t('enableConnection')}
             hint={current ? t(statusMessages[current.status]) : undefined}
+            error={current && connectionErrorText(current, t)}
             value={draft.enabled}
             onValueChange={(enabled) => setDraft({ ...draft, enabled })}
           />
-          {current && <Pairing bot={current} />}
+          <Pairing bot={current} />
         </SettingsCard>
       </ConnectionSection>
       <FeedbackSettings
@@ -410,29 +441,40 @@ function SettingsContent({ surface }: { surface: PluginSurfaceProps }) {
     useCallback(() => list({}), [list]),
     5000,
   );
-  const [editing, setEditing] = useState<Connection>();
-  const [original, setOriginal] = useState<PublicConnection>();
-  function open(bot?: PublicConnection) {
-    setOriginal(bot);
-    setEditing(bot ?? createConnection());
+  const [editing, setEditing] = useState<{
+    initial: Connection;
+    original?: PublicConnection;
+    revealPairing?: boolean;
+  }>();
+  function open(bot?: PublicConnection, revealPairing?: boolean) {
+    setEditing({ initial: bot ?? createConnection(), original: bot, revealPairing });
   }
   function close() {
     setEditing(undefined);
-    setOriginal(undefined);
     state.refresh();
   }
-  if (editing)
+  if (editing) {
+    const { initial, original, revealPairing } = editing;
     return (
       <ConnectionEditor
-        key={editing.id}
-        initial={editing}
+        key={`${initial.id}:${original ? 'saved' : 'draft'}`}
+        initial={initial}
         revision={original?.revision}
-        current={state.data?.find((bot) => bot.id === editing.id) ?? original}
+        current={original && (state.data?.find((bot) => bot.id === initial.id) ?? original)}
+        revealPairing={revealPairing}
         close={close}
-        onSaved={close}
+        onSaved={(created) => {
+          if (created) {
+            open(created, true);
+            state.refresh();
+          } else {
+            close();
+          }
+        }}
         surface={surface}
       />
     );
+  }
   return (
     <SettingsSection title={t('botConnections')}>
       <SettingsCard>
@@ -444,7 +486,7 @@ function SettingsContent({ surface }: { surface: PluginSurfaceProps }) {
           <SettingsAction
             key={bot.id}
             label={bot.name}
-            hint={`${t(bot.channel)} · ${t(statusMessages[bot.status])}`}
+            hint={[t(bot.channel), t(statusMessages[bot.status]), connectionErrorText(bot, t)].filter(Boolean).join(' · ')}
             error={bot.needsRouteReview ? t('reviewDestination') : undefined}
             actionLabel={t('edit')}
             onPress={() => open(bot)}

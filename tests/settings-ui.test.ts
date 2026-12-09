@@ -7,7 +7,7 @@ import { PLUGIN_NAME } from '../shared/identity.ts';
 
 async function openSettings(
   browser: Browser,
-  fixture: 'empty' | 'legacy-feishu' | 'route-review' = 'empty',
+  fixture: 'empty' | 'legacy-feishu' | 'route-review' | 'connection-error' = 'empty',
   locale = 'zh-CN',
   { hostDetails = false } = {},
 ) {
@@ -53,6 +53,21 @@ async function openSettings(
   return page;
 }
 
+test('settings show the failed connection stage and error code in the host language', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'connection-error', 'en');
+    await expect(page.getByText(/Could not load the Feishu SDK.*MODULE_NOT_FOUND/)).toBeVisible();
+    await page.getByRole('button', { name: 'Edit', exact: true }).click();
+    await expect(page.getByRole('alert')).toHaveText(/Could not load the Feishu SDK.*MODULE_NOT_FOUND/);
+    await page.locator('#root').evaluate((root) => root.setAttribute('data-locale', 'zh-CN'));
+    await expect(page.getByRole('alert')).toHaveText(/无法加载飞书 SDK.*MODULE_NOT_FOUND/);
+    assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
+
 test('settings use the host language and keep the draft when it changes', async () => {
   const browser = await chromium.launch();
   try {
@@ -81,10 +96,14 @@ test('settings use the host language and keep the draft when it changes', async 
 test('settings saves credentials write-only, validates provider options and routes topic replies per group', async () => {
   const browser = await chromium.launch();
   try {
-    const page = await openSettings(browser);
+    const page = await openSettings(browser, 'empty', 'zh-CN', { hostDetails: true });
+    await page.setViewportSize({ width: 390, height: 400 });
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     const field = (name: string) => page.getByLabel(name, { exact: true });
     await button('新建连接').click();
+    const generateCode = button('生成配对码');
+    await expect(generateCode).toBeDisabled();
+    await expect(page.getByText('启用并保存连接后即可生成配对码。')).toBeVisible();
     await expect(field('处理提示')).toHaveValue('reaction');
     await expect(field('回应表情')).toHaveValue('Typing');
     await expect(field('完成后添加 DONE 表情')).toBeChecked();
@@ -101,15 +120,19 @@ test('settings saves credentials write-only, validates provider options and rout
     await field('模型').selectOption('m');
     await button('保存连接').click();
     await expect(page.getByText('请选择该模型支持的思考强度')).toBeVisible();
+    await expect(generateCode).toBeDisabled();
     await field('思考强度').selectOption('high');
     await field('运行模式').selectOption('ro');
+    await expect(generateCode).not.toBeInViewport();
     await button('保存连接').click();
-    await button('编辑').click();
+    await expect(page.getByRole('heading', { name: '飞书测试', exact: true })).toBeVisible();
+    await expect(generateCode).toBeEnabled();
+    await expect(generateCode).toBeInViewport();
     await expect(field('App Secret')).toHaveValue('');
     await expect(field('回应表情')).toHaveValue('OK');
     await expect(field('基准分支')).toHaveValue('main');
     await expect(field('思考强度')).toHaveValue('high');
-    await button('生成配对码').click();
+    await generateCode.click();
     await expect(page.getByText('12345678', { exact: false })).toBeVisible();
     await button('添加群').click();
     await field('选择最近的群').selectOption('oc_test');
@@ -355,7 +378,8 @@ test('进度设置按连接回读，关闭后隐藏从属项并保留钉钉模�
       await expect(field(label)).toHaveCount(0);
     }
     await button('保存连接').click();
-    await button('编辑').click();
+    await expect(page.getByRole('heading', { name: '钉钉模板测试', exact: true })).toBeVisible();
+    await expect(button('生成配对码')).toBeDisabled();
     await expect(field('更新进度消息')).not.toBeChecked();
     await expect(field('最终答复位置')).toHaveCount(0);
     await field('更新进度消息').check();

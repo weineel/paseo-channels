@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ChannelAdapter, Incoming, ProgressView } from '../../shared/channel.ts';
-import { credential, textChunks } from './common.ts';
+import { credential, diagnosticCodes, textChunks } from './common.ts';
 
 interface BotUser {
   id: number;
@@ -53,6 +53,8 @@ function normalize(message: TelegramMessage, bot: BotUser): Incoming | null {
 
 function botApi(fetcher: typeof fetch, token: string, signal: AbortSignal) {
   return async function api<T>(method: string, body: object, timeoutMs = 40000): Promise<T> {
+    let status: number | undefined;
+    let code: ReturnType<typeof diagnosticCodes>[number] | undefined;
     try {
       const response = await fetcher('https://api.telegram.org/bot' + token + '/' + method, {
         method: 'POST',
@@ -61,6 +63,7 @@ function botApi(fetcher: typeof fetch, token: string, signal: AbortSignal) {
         signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
         redirect: 'error',
       });
+      if (!response.ok) status = response.status;
       const envelope = (await response.json()) as { ok: boolean; result: T; description?: string };
       if (response.ok && envelope.ok) return envelope.result;
       // A repeated edit after an unconfirmed response has already delivered this view.
@@ -70,10 +73,11 @@ function botApi(fetcher: typeof fetch, token: string, signal: AbortSignal) {
         envelope.description?.startsWith('Bad Request: message is not modified')
       )
         return envelope.result;
-    } catch {
-      /* Fetch exceptions can include the bot token in the URL. */
+    } catch (error) {
+      // Fetch exceptions can include the bot token in the URL.
+      [code] = diagnosticCodes(error);
     }
-    throw new Error(`Telegram ${method} 失败`);
+    throw Object.assign(new Error(`Telegram ${method} 失败`), { code, status });
   };
 }
 
@@ -130,6 +134,7 @@ export function telegramAdapter(fetcher: typeof fetch = fetch): ChannelAdapter {
         let offset = 0;
         let backoff = 1000;
         while (!signal.aborted) {
+          let stage: 'polling' | 'messages' = 'polling';
           try {
             const result = await api<{ update_id: number; message?: TelegramMessage }[]>('getUpdates', {
               offset,
@@ -139,15 +144,16 @@ export function telegramAdapter(fetcher: typeof fetch = fetch): ChannelAdapter {
             if (signal.aborted) return;
             status('online');
             backoff = 1000;
+            stage = 'messages';
             for (const update of result) {
               if (signal.aborted) return;
               const incoming = update.message && normalize(update.message, bot);
               if (incoming) await receive(incoming);
               offset = update.update_id + 1;
             }
-          } catch {
+          } catch (error) {
             if (signal.aborted) return;
-            status('error');
+            status('error', { stage, codes: diagnosticCodes(error) });
             await delay(backoff, undefined, { signal }).catch(() => {});
             backoff = Math.min(backoff * 2, 30000);
           }
@@ -163,7 +169,7 @@ export function telegramAdapter(fetcher: typeof fetch = fetch): ChannelAdapter {
             poll = updates(bot);
           } catch (error) {
             if (!signal.aborted) {
-              status('error');
+              status('error', { stage: 'identity', codes: diagnosticCodes(error) });
               throw error;
             }
           }

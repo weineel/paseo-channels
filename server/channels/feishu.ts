@@ -2,7 +2,8 @@ import { ReactionRejectedError } from '../errors.ts';
 import { loadSdk } from './sdk.ts';
 import type { Client, WSClient } from '@larksuiteoapi/node-sdk';
 import type { ChannelAdapter, Incoming, ProgressView } from '../../shared/channel.ts';
-import { credential, replyBatch, replyKey, textChunks } from './common.ts';
+import type { ConnectionError } from '../../shared/model.ts';
+import { credential, diagnosticCodes, replyBatch, replyKey, textChunks } from './common.ts';
 
 interface FeishuEvent {
   sender: { sender_type: string; sender_id?: { open_id?: string } };
@@ -111,30 +112,7 @@ function progressCard(view: ProgressView) {
 const noop = () => {};
 const logger = { error: noop, warn: noop, info: noop, debug: noop, trace: noop };
 
-function logFailure(stage: 'sdk' | 'identity' | 'socket' | 'reaction', error: unknown) {
-  // SDK and HTTP error objects can contain credentials. Only retain allowlisted diagnostics.
-  const details = error as {
-    code?: unknown;
-    response?: { status?: unknown; data?: { code?: unknown } };
-  } | null;
-  const systemCodes = [
-    'MODULE_NOT_FOUND',
-    'ERR_REQUIRE_ESM',
-    'ERR_MODULE_NOT_FOUND',
-    'ETIMEDOUT',
-    'ECONNREFUSED',
-    'ECONNRESET',
-    'ENOTFOUND',
-    'EAI_AGAIN',
-    'ERR_BAD_REQUEST',
-    'ERR_BAD_RESPONSE',
-    'CERT_HAS_EXPIRED',
-  ];
-  const codes: (number | string)[] = [];
-  if (typeof details?.code === 'string' && systemCodes.includes(details.code)) codes.push(details.code);
-  for (const candidate of [details?.response?.status, details?.response?.data?.code, details?.code]) {
-    if (typeof candidate === 'number' && Number.isSafeInteger(candidate)) codes.push(candidate);
-  }
+function logFailure(stage: ConnectionError['stage'] | 'reaction', codes: ConnectionError['codes']) {
   console.warn(
     `[paseo-channel] feishu ${stage} failed` + (codes.length ? ' (' + codes.join(', ') + ')' : ''),
   );
@@ -148,6 +126,16 @@ export const feishu: ChannelAdapter = {
     let client: Client | undefined;
     let socket: WSClient | undefined;
     let stopped = false;
+    function reportFailure(stage: 'sdk' | 'identity' | 'socket', error: unknown) {
+      const codes = diagnosticCodes(error);
+      // The SDK's terminal endpoint-discovery error wraps the numeric code in its message.
+      if (stage === 'socket' && error instanceof Error && !codes.length) {
+        const match = /^pullConnectConfig failed: code=([1-9]\d{0,9}),/.exec(error.message);
+        if (match) codes.push(Number(match[1]));
+      }
+      logFailure(stage, codes);
+      status('error', { stage, codes });
+    }
     async function messageRequest<T = unknown>(
       method: 'POST' | 'PATCH' | 'DELETE',
       path: string,
@@ -217,17 +205,13 @@ export const feishu: ChannelAdapter = {
               if (!stopped) status('connecting');
             },
             onError: (error) => {
-              if (!stopped) {
-                logFailure('socket', error);
-                status('error');
-              }
+              if (!stopped) reportFailure('socket', error);
             },
           });
           await socket.start({ eventDispatcher: dispatcher });
         } catch (error) {
           if (!stopped) {
-            logFailure(stage, error);
-            status('error');
+            reportFailure(stage, error);
             throw new Error('飞书连接失败，请检查应用凭据、机器人能力和网络');
           }
         }
@@ -278,7 +262,7 @@ export const feishu: ChannelAdapter = {
           if (typeof reactionId !== 'string' || !reactionId) throw new Error('缺少飞书表情回执');
           return { reactionId };
         } catch (error) {
-          logFailure('reaction', error);
+          logFailure('reaction', diagnosticCodes(error));
           const details = error as { code?: number; response?: { status?: number; data?: { code?: number } } } | null;
           const code = details?.response?.data?.code ?? details?.code;
           const status = details?.response?.status;

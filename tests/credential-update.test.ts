@@ -55,7 +55,11 @@ test('首次令牌无效后可从设置更新并重连，已验证的机器人�
     dmOverrides: [],
   };
   await bridge.start();
-  await bridge.save(spec, { token: 'initial-invalid' }, null);
+  const saved = await bridge.save(spec, { token: 'initial-invalid' }, null);
+  assert.ok(saved);
+  assert.equal(saved.revision, bridge.list()[0].revision);
+  assert.equal(saved.hasCredentials, true);
+  assert.doesNotMatch(JSON.stringify(saved), /initial-invalid/);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(bridge.list()[0].status, 'error');
   await bridge.save(spec, { token: 'first-valid' }, bridge.list()[0].revision);

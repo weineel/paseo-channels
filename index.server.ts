@@ -25,10 +25,9 @@ export default function contribute(server: PluginServerContext) {
   server.handle(listRpc, () => bridge.list());
   server.handle(discoveriesRpc, ({ id }) => store.discoveries(id));
   server.handle(pairRpc, ({ id }) => store.pair(id));
-  server.handle(saveRpc, async (input) => {
-    await bridge.save(input.connection, input.credentials, input.expectedRevision);
-    return {};
-  });
+  server.handle(saveRpc, async (input) => ({
+    connection: await bridge.save(input.connection, input.credentials, input.expectedRevision),
+  }));
   server.handle(removeRpc, async (input) => {
     await bridge.remove(input.id, input.expectedRevision);
     return {};

@@ -63,11 +63,14 @@ export function SettingsSwitch(props: ComponentProps<typeof ui.SettingsSwitch>) 
     <label>
       {props.label}
       <input
+        aria-label={props.label}
         type="checkbox"
         checked={props.value}
         disabled={props.disabled}
         onChange={(e) => props.onValueChange(e.target.checked)}
       />
+      {props.hint && <small>{props.hint}</small>}
+      {props.error && <small role="alert">{props.error}</small>}
     </label>
   );
 }

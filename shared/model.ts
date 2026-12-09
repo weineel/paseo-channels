@@ -59,6 +59,33 @@ export const connection = z.object({
 export type Route = z.infer<typeof route>;
 export type Launch = z.infer<typeof launch>;
 export type Connection = z.infer<typeof connection>;
+export const connectionErrorCode = z.union([
+  z.int().positive(),
+  z.enum([
+    'MODULE_NOT_FOUND',
+    'ERR_REQUIRE_ESM',
+    'ERR_MODULE_NOT_FOUND',
+    'ETIMEDOUT',
+    'ECONNABORTED',
+    'ECONNREFUSED',
+    'ECONNRESET',
+    'ENOTFOUND',
+    'EAI_AGAIN',
+    'ERR_BAD_REQUEST',
+    'ERR_BAD_RESPONSE',
+    'CERT_HAS_EXPIRED',
+    'UND_ERR_CONNECT_TIMEOUT',
+    'UND_ERR_HEADERS_TIMEOUT',
+    'TokenInvalid',
+    'InvalidIntents',
+    'DisallowedIntents',
+  ]),
+]);
+const connectionError = z.object({
+  stage: z.enum(['sdk', 'identity', 'socket', 'polling', 'messages', 'startup']),
+  codes: z.array(connectionErrorCode),
+});
+export type ConnectionError = z.infer<typeof connectionError>;
 export const publicConnection = connection.extend({
   revision: z.string(),
   owner: z.string().nullable(),
@@ -66,6 +93,7 @@ export const publicConnection = connection.extend({
   lastUnconfirmed: z.number().optional(),
   needsRouteReview: z.boolean().optional(),
   status: z.enum(['disabled', 'connecting', 'online', 'error']),
+  connectionError: connectionError.optional(),
 });
 export type PublicConnection = z.infer<typeof publicConnection>;
 const named = z.object({ id, name: z.string() });

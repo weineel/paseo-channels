@@ -1,3 +1,5 @@
+import type { ConnectionError } from './model.ts';
+
 export type Channel = 'feishu' | 'dingtalk' | 'discord' | 'telegram';
 export type Credentials = Record<string, string>;
 export interface Incoming {
@@ -58,7 +60,7 @@ export interface ChannelAdapter {
   create(
     credentials: Credentials,
     receive: (message: Incoming) => Promise<void>,
-    status: (state: 'connecting' | 'online' | 'error') => void,
+    status: (state: 'connecting' | 'online' | 'error', error?: ConnectionError) => void,
     identified?: (id: string) => void,
     lookupProgress?: LookupProgress,
   ): Transport;

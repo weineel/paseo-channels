@@ -8,6 +8,7 @@ import {
   defaultFeishuReceiptFeedback,
   defaultFeedbackSettings,
   type Connection,
+  type ConnectionError,
   type PublicConnection,
   type Route,
 } from '../shared/model.ts';
@@ -33,6 +34,7 @@ interface Host {
 interface Live {
   transport: Transport;
   status: PublicConnection['status'];
+  connectionError?: ConnectionError;
   retry?: ReturnType<typeof setTimeout>;
 }
 export class Bridge {
@@ -50,7 +52,12 @@ export class Bridge {
   ) {}
 
   list(): PublicConnection[] {
-    return this.store.list().map((c) => ({ ...c, status: this.live.get(c.id)?.status ?? c.status }));
+    return this.store.list().map((c) => this.liveConnection(c));
+  }
+  private liveConnection(c: PublicConnection): PublicConnection {
+    const entry = this.live.get(c.id);
+    if (!entry) return c;
+    return { ...c, status: entry.status, connectionError: entry.connectionError };
   }
   async start() {
     this.stopped = false;
@@ -85,6 +92,7 @@ export class Bridge {
     const latest = this.store.list().find((item) => item.id === c.id);
     if (latest?.enabled && !this.live.has(c.id)) this.connect(latest);
     this.wake();
+    if (latest) return this.liveConnection(latest);
   }
   async remove(id: string, revision: string) {
     this.store.remove(id, revision);
@@ -111,7 +119,7 @@ export class Bridge {
           await transport.reply(m, '配对成功。现在可以在 Paseo 设置页为该连接选择消息去向。');
         if (result === 'queued') this.wake();
       },
-      (status) => changed(status),
+      (status, failure) => changed(status, failure),
       (remote) => {
         if (current()) this.store.identify(c.id, c.channel, remote);
       },
@@ -120,10 +128,11 @@ export class Bridge {
     );
     const entry: Live = { transport, status: 'connecting' };
     this.live.set(c.id, entry);
-    const changed = (status: Live['status']) => {
+    const changed = (status: Live['status'], failure?: ConnectionError) => {
       if (!current()) return;
       entry.status = status;
       if (status === 'error') {
+        entry.connectionError = failure ?? entry.connectionError ?? { stage: 'startup', codes: [] };
         if (entry.retry) return;
         entry.retry = setTimeout(async () => {
           if (!current()) return;
@@ -133,6 +142,7 @@ export class Bridge {
           if (latest?.enabled) this.connect(latest);
         }, 15000);
       } else {
+        entry.connectionError = undefined;
         clearTimeout(entry.retry);
         entry.retry = undefined;
         if (status === 'online') this.wake();

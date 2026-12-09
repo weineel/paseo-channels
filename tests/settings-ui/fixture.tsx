@@ -7,7 +7,7 @@ import {
 import type { PluginSurfaceProps } from '@getpaseo/plugin/client';
 import { ChannelSettings } from '../../client/settings.tsx';
 import { connection, type Catalog, type PublicConnection } from '../../shared/model.ts';
-import { saveRpc, removeRpc } from '../../shared/rpc.ts';
+import { pairRpc, saveRpc, removeRpc } from '../../shared/rpc.ts';
 
 const rows = new Map<string, PublicConnection>();
 const root = document.getElementById('root')!;
@@ -39,6 +39,21 @@ const surface: PluginSurfaceProps = {
     },
   },
 };
+if (fixture === 'connection-error') {
+  rows.set('failed', {
+    id: 'failed',
+    channel: 'feishu',
+    name: 'Failing bot',
+    enabled: true,
+    groups: [],
+    dmOverrides: [],
+    revision: 'failed',
+    owner: null,
+    hasCredentials: true,
+    status: 'error',
+    connectionError: { stage: 'sdk', codes: ['MODULE_NOT_FOUND'] },
+  });
+}
 if (fixture === 'legacy-feishu' || fixture === 'route-review') {
   rows.set('legacy', {
     id: 'legacy',
@@ -90,17 +105,22 @@ async function invoke(method: string, input: unknown) {
       const item = connection.parse(command.connection),
         prior = rows.get(item.id);
       if (command.expectedRevision !== (prior?.revision ?? null)) throw new Error('连接已更新');
-      rows.set(item.id, {
+      const saved: PublicConnection = {
         ...item,
         revision: String(++revision),
         owner: null,
         hasCredentials: !!command.credentials || !!prior?.hasCredentials,
         status: item.enabled ? 'online' : 'disabled',
-      });
-      return {};
+      };
+      rows.set(item.id, saved);
+      return { connection: saved };
     }
-    case 'connections.pair':
+    case 'connections.pair': {
+      const { id } = pairRpc.input.parse(input);
+      const bot = rows.get(id);
+      if (!bot?.enabled || !bot.hasCredentials) throw new Error('连接不可配对');
       return { code: '12345678', expiresAt: Date.now() + 60_000 };
+    }
     case 'connections.remove': {
       const command = removeRpc.input.parse(input);
       rows.delete(command.id);

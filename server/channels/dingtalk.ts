@@ -1,6 +1,6 @@
 import { clearTimeout, setTimeout } from 'node:timers';
 import type { ChannelAdapter, Incoming, ProgressView } from '../../shared/channel.ts';
-import { credential, digest, textChunks } from './common.ts';
+import { credential, diagnosticCodes, digest, textChunks } from './common.ts';
 
 const base = 'https://api.dingtalk.com/v1.0';
 const topic = '/v1.0/im/bot/messages/get';
@@ -129,9 +129,9 @@ export function dingtalkAdapter(
         status('connecting');
         retry = setTimeout(() => {
           retry = undefined;
-          void connect().catch(() => {
+          void connect().catch((error) => {
             if (!abort.signal.aborted) {
-              status('error');
+              status('error', { stage: 'socket', codes: diagnosticCodes(error) });
               reconnect();
             }
           });
@@ -184,17 +184,17 @@ export function dingtalkAdapter(
             reconnect();
           }
         });
-        ws.addEventListener('error', () => {
-          if (!abort.signal.aborted) status('error');
+        ws.addEventListener('error', (event) => {
+          if (!abort.signal.aborted) status('error', { stage: 'socket', codes: diagnosticCodes(event) });
         });
         ws.addEventListener('message', (event) => {
           if (!(event instanceof MessageEvent) || typeof event.data !== 'string') return;
           try {
             void handle(ws, JSON.parse(event.data)).catch(() => {
-              if (!abort.signal.aborted) status('error');
+              if (!abort.signal.aborted) status('error', { stage: 'messages', codes: [] });
             });
           } catch {
-            if (!abort.signal.aborted) status('error');
+            if (!abort.signal.aborted) status('error', { stage: 'messages', codes: [] });
           }
         });
       }
@@ -243,9 +243,9 @@ export function dingtalkAdapter(
           status('connecting');
           try {
             await connect();
-          } catch {
+          } catch (error) {
             if (!abort.signal.aborted) {
-              status('error');
+              status('error', { stage: 'socket', codes: diagnosticCodes(error) });
               throw new Error('钉钉 Stream 连接失败，请检查凭据和应用设置');
             }
           }
