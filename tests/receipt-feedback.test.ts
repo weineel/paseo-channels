@@ -6,13 +6,15 @@ import test from 'node:test';
 import { Bridge } from '../server/bridge.ts';
 import { Store } from '../server/store.ts';
 import { ActionError, ReactionRejectedError } from '../server/errors.ts';
-import type { ChannelAdapter, Incoming } from '../shared/channel.ts';
+import type { ChannelAdapter, Incoming, ProgressToolCalls } from '../shared/channel.ts';
 import type { Connection } from '../shared/model.ts';
 
 test('飞书按连接选择表情、文字或关闭回执，表情权限不足时仍发送最终答复', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'paseo-receipt-'));
   const store = new Store(dir);
   const actions: string[] = [];
+  const toolCalls = { calls: [{ title: '读取文件 · README.md', status: '已完成' }], omitted: 0 };
+  const inlineTools = new Map<string, ProgressToolCalls | undefined>();
   const adapter: ChannelAdapter = {
     create(credentials, _receive, status) {
       return {
@@ -26,7 +28,10 @@ test('飞书按连接选择表情、文字或关闭回执，表情权限不足�
           return { messageId: 'card' };
         },
         async updateProgress(message, _, view) {
-          if (view.answer) actions.push([credentials.appId, 'inline', message.id].join(':'));
+          if (view.answer) {
+            actions.push([credentials.appId, 'inline', message.id].join(':'));
+            inlineTools.set(credentials.appId, view.toolCalls);
+          }
           return true;
         },
         async acknowledge(message, emoji, assertCurrent) {
@@ -57,8 +62,9 @@ test('飞书按连接选择表情、文字或关闭回执，表情权限不足�
         assert.equal(route.kind, 'agent');
         return { agentId: route.agentId, workspaceId: 'workspace' };
       },
-      async run(agentId) {
+      async run(agentId, _messageId, _text, _recovering, options) {
         if (agentId === 'failed') throw new ActionError('agent failed');
+        await options?.onProgress?.(undefined, '读取文件 · 已完成', options.includeToolDetails ? toolCalls : undefined);
         return { text: 'done', turnId: 'test-turn' };
       },
     },
@@ -75,7 +81,7 @@ test('飞书按连接选择表情、文字或关闭回执，表情权限不足�
     { id: 'custom', receiptFeedback: 'reaction', receiptEmoji: 'THINKING', removeStartReceipt: false, answerPlacement: 'reply' },
     { id: 'denied', completionReaction: true },
     { id: 'text', receiptFeedback: 'text' },
-    { id: 'silent', receiptFeedback: 'off', completionReaction: true },
+    { id: 'silent', receiptFeedback: 'off', completionReaction: true, progressDetail: 'stages' },
     { id: 'failed', receiptFeedback: 'off', completionReaction: true },
     { id: 'direct', progressEnabled: false },
     { id: 'quiet', progressEnabled: false, receiptFeedback: 'text', completionReaction: false },
@@ -107,6 +113,8 @@ test('飞书按连接选择表情、文字或关闭回执，表情权限不足�
   }
   await bridge.start();
   await t.waitFor(() => assert.equal(store.pending().length, 0));
+  assert.deepEqual(inlineTools.get('legacy'), toolCalls);
+  assert.equal(inlineTools.get('silent'), undefined);
   for (const [id, expected] of [
     ['legacy', ['legacy:reaction:m1:Typing', 'legacy:progress:m1', 'legacy:inline:m1', 'legacy:reaction:m1:DONE', 'legacy:remove:test-reaction']],
     ['custom', ['custom:reaction:m1:THINKING', 'custom:progress:m1', 'custom:answer:m1', 'custom:reaction:m1:DONE']],

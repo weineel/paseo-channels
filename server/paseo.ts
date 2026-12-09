@@ -16,7 +16,9 @@ import {
   type PaseoAgent,
 } from '@getpaseo/client';
 import { createHostClient } from '@getpaseo/client/node';
+import type { ProgressToolCalls } from '../shared/channel.ts';
 import type { Catalog, Launch, Options, Route } from '../shared/model.ts';
+import { collectToolCalls, describeToolProgress } from './tool-progress.ts';
 
 const exec = promisify(execFile);
 const quiet = { debug() {}, info() {}, warn() {}, error() {} };
@@ -26,8 +28,9 @@ type InspectWorkspaceRecovery = ReturnType<typeof createHostClient>['inspectWork
 export interface RunOptions {
   turnId?: string;
   projectWorkspaceId?: string;
+  includeToolDetails?: boolean;
   onTurnKnown?(turnId: string): void;
-  onProgress?(stage: '执行中' | '等待批准' | undefined, tools: string): Promise<void>;
+  onProgress?(stage: '执行中' | '等待批准' | undefined, tools: string, toolCalls?: ProgressToolCalls): Promise<void>;
   assertCurrent?(): void;
   beforeSubmit?(): void;
 }
@@ -202,29 +205,6 @@ async function agentConfig(
   };
 }
 
-const toolKinds = {
-  shell: '执行命令', read: '读取文件', edit: '编辑文件', write: '写入文件', search: '搜索',
-  fetch: '获取网页', worktree_setup: '准备工作区', sub_agent: '调用子智能体', plan: '更新计划',
-  plain_text: undefined, unknown: undefined,
-};
-const toolStates = { running: '执行中', completed: '已完成', failed: '失败', canceled: '已取消' };
-
-function summarizeTools(turn: Page['entries']): string {
-  const calls = new Map<string, string>();
-  for (const { item } of turn) {
-    if (item.type !== 'tool_call' || !item.callId || !Object.hasOwn(toolStates, item.status)) continue;
-    // Provider display names can include a shell command, a file path, or prose.
-    // Use the public tool category or a short, identifier-only tool name.
-    const kind = item.detail?.type;
-    const category = kind && Object.hasOwn(toolKinds, kind) ? toolKinds[kind] : undefined;
-    const name = category ?? (/^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/.test(item.name) ? item.name : '工具');
-    calls.set(item.callId, `${name} · ${toolStates[item.status]}`);
-  }
-  const rows = [...calls.values()].slice(-12);
-  if (calls.size > rows.length) rows.unshift(`另有 ${calls.size - rows.length} 个较早的工具调用`);
-  return rows.join('\n');
-}
-
 // Projection can split a turn across pages. Include the whole oldest turn and
 // fail closed if a provider cannot establish which inbound message owns it.
 async function readTurn(
@@ -283,7 +263,7 @@ async function readTurn(
         seen: true,
         turnId: source.turnId,
         unresolvedError,
-        tools: summarizeTools(turn),
+        calls: collectToolCalls(turn),
         latestTurn:
           accumulated.findLast((e) => e.turnId || e.item.type === 'user_message')?.turnId ===
           source.turnId,
@@ -590,7 +570,13 @@ export class PaseoHost {
             const canceled = () => canceledTurns.has(turnId) || this.#wasCanceled?.(agentId, turnId);
             let stage: '执行中' | '等待批准' | undefined;
             if (ownActive && !canceled()) stage = waiting ? '等待批准' : '执行中';
-            await options.onProgress?.(stage, observation.tools ?? '');
+            if (options.onProgress) {
+              const { tools, toolCalls } = describeToolProgress(
+                observation.calls ?? [], options.includeToolDetails, snapshot?.cwd,
+              );
+              if (toolCalls) await options.onProgress(stage, tools, toolCalls);
+              else await options.onProgress(stage, tools);
+            }
             if (canceled()) throw new CanceledTurnError('本轮已取消。', turnId);
             if (waiting) return { ...permissionReply, turnId };
           }

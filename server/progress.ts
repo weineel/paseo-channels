@@ -1,11 +1,13 @@
-import type { ProgressView, ReplyReceipt, Transport } from '../shared/channel.ts';
+import type { ProgressToolCalls, ProgressView, ReplyReceipt, Transport } from '../shared/channel.ts';
 import { defaultFeedbackSettings, type Connection } from '../shared/model.ts';
 import type { Job, Store } from './store.ts';
+import { restoreToolProgress } from './tool-progress.ts';
 
 export type ProgressStage = '已接收' | '执行中' | '等待批准' | '已完成' | '已取消' | '失败';
 export interface JobProgress {
   stages: ProgressStage[];
   tools: string;
+  toolCalls?: ProgressToolCalls;
   receipt?: ReplyReceipt;
   published?: string;
   finalDelivery?: 'inline' | 'reply';
@@ -18,7 +20,12 @@ export function progressView(progress: JobProgress): ProgressView {
   return {
     title: progress.stages.at(-1) ?? '已接收',
     details: [progress.stages.join(' → '), progress.tools].filter(Boolean).join('\n'),
+    ...(progress.toolCalls && { toolCalls: progress.toolCalls }),
   };
+}
+
+function progressVersion(view: ProgressView) {
+  return view.toolCalls ? JSON.stringify([view.details, view.toolCalls]) : view.details;
 }
 
 // All changes to one job run serially under the bridge's agent reservation.
@@ -28,9 +35,19 @@ export class RunProgress {
     private job: Job,
     private transport: Transport,
     private store: Store,
-    private settings: Pick<Connection, 'progressDetail' | 'answerPlacement' | 'cardTemplateId'>,
+    private settings: Pick<Connection, 'channel' | 'progressDetail' | 'answerPlacement' | 'cardTemplateId'>,
     private assertCurrent: () => void,
-  ) {}
+  ) {
+    const progress = job.progress;
+    if (
+      settings.channel === 'feishu' && this.detail === 'tools' &&
+      progress?.tools && !progress.toolCalls
+    ) progress.toolCalls = restoreToolProgress(progress.tools);
+  }
+
+  private get detail() {
+    return this.settings.progressDetail ?? defaultFeedbackSettings.progressDetail;
+  }
 
   private async typing() {
     if (!this.transport.typing || Date.now() - this.lastTyping < 4000) return;
@@ -47,16 +64,17 @@ export class RunProgress {
     progress.receipt = await this.transport
       .startProgress?.(this.job.message, view, this.settings.cardTemplateId)
       .catch(() => undefined);
-    if (progress.receipt) progress.published = view.details;
+    if (progress.receipt) progress.published = progressVersion(view);
     this.store.update(this.job);
     return !!progress.receipt;
   }
 
-  async observe(stage: '执行中' | '等待批准' | undefined, tools?: string) {
+  async observe(stage: '执行中' | '等待批准' | undefined, tools?: string, toolCalls?: ProgressToolCalls) {
     const progress = this.job.progress;
     if (!progress?.receipt || !this.transport.updateProgress) return;
-    const detail = this.settings.progressDetail ?? defaultFeedbackSettings.progressDetail;
+    const detail = this.detail;
     if (tools !== undefined) progress.tools = detail === 'tools' ? tools : '';
+    if (toolCalls !== undefined) progress.toolCalls = detail === 'tools' ? toolCalls : undefined;
     // A terminal snapshot supplies tool outcomes without implying the turn is still executing.
     if (!stage) return;
     if (stage === '执行中') await this.typing();
@@ -65,12 +83,13 @@ export class RunProgress {
       progress.stages = progress.stages.slice(-16);
     }
     const view = progressView(progress);
-    if (view.details === progress.published) return;
+    const version = progressVersion(view);
+    if (version === progress.published) return;
     this.assertCurrent();
     const sent = await this.transport
       .updateProgress(this.job.message, progress.receipt, view)
       .catch(() => false);
-    if (sent) progress.published = view.details;
+    if (sent) progress.published = version;
     this.store.update(this.job);
   }
 

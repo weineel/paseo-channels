@@ -402,6 +402,7 @@ export class Bridge {
     if (this.stopped || !this.store.current(job)) return;
     if (job.answer === undefined) {
       const recovering = job.started;
+      const reportProgress = showProgress && !!job.progress?.receipt;
       let result;
       let needsRouteReview = false;
       try {
@@ -418,8 +419,10 @@ export class Bridge {
             job.turnId = turnId;
             this.store.update(job);
           },
-          onProgress: showProgress && job.progress?.receipt
-            ? (stage, tools) => progress.observe(stage, tools)
+          includeToolDetails: reportProgress && settings.channel === 'feishu' &&
+            (settings.progressDetail ?? defaultFeedbackSettings.progressDetail) === 'tools',
+          onProgress: reportProgress
+            ? (stage, tools, toolCalls) => progress.observe(stage, tools, toolCalls)
             : undefined,
           assertCurrent: () => this.assertCurrent(job),
         });

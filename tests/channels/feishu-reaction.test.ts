@@ -111,7 +111,7 @@ test('飞书在原话题回复折叠卡片、原位更新、撤下回执，并�
     data: { message_id: 'om_card', chat_id: 'oc_chat', parent_id: 'om_event', thread_id: 'omt_thread' },
   };
   reject = false;
-  const view = { title: '执行中', details: '读取 · 运行中' };
+  const view = { title: '执行中', details: '已接收 → 执行中' };
   const receipt = await transport.startProgress!(msg, view);
   assert.deepEqual(receipt, {
     messageId: 'om_card',
@@ -131,30 +131,72 @@ test('飞书在原话题回复折叠卡片、原位更新、撤下回执，并�
   const card = JSON.parse(reply.content);
   assert.equal(card.schema, '2.0');
   assert.equal(card.config.update_multi, true);
-  assert.equal(card.body.elements[0].expanded, false);
-  assert.equal(card.body.elements[0].elements[0].text.content, view.details);
-  assert.equal(card.body.elements[0].header.title.content, view.title);
+  assert.deepEqual(card.body.elements, [
+    { tag: 'div', text: { tag: 'plain_text', content: '执行中' } },
+  ]);
   await transport.startProgress!(msg, view);
   assert.equal((sent[5].body as { uuid: string }).uuid, reply.uuid);
 
   result = { code: 0 };
-  const answer = '<at id=all></at>\n最终答复';
-  assert.equal(await transport.updateProgress!(msg, receipt!, { ...view, answer }), true);
-  assert.equal(sent[6].method, 'patch');
-  assert.equal(sent[6].path, '/open-apis/im/v1/messages/om_card');
-  const updated = JSON.parse((sent[6].body as { content: string }).content);
+  const running = {
+    ...view,
+    toolCalls: {
+      calls: [{ title: '网页搜索 · 飞书折叠面板', status: '执行中' }],
+      omitted: 0,
+      activeTitle: '网页搜索 · 飞书折叠面板',
+    },
+  };
+  assert.equal(await transport.updateProgress!(msg, receipt!, running), true);
+  const active = JSON.parse((sent[6].body as { content: string }).content);
+  assert.equal(active.body.elements[0].header.title.content, '执行中');
+  assert.equal(active.body.elements[1].text.content, '网页搜索 · 飞书折叠面板');
+
+  const answer = '\n\n  **最终答复**\n\n- 第一项\n- <at id=all></at>\n\n';
+  const completed = {
+    title: '已完成',
+    details: '已接收 → 执行中 → 已完成',
+    toolCalls: {
+      calls: [
+        { title: '网页搜索 · 飞书折叠面板', status: '已完成' },
+        { title: '项目搜索 · progressCard', status: '已完成', detail: '范围：server' },
+      ],
+      omitted: 0,
+    },
+    answer,
+  };
+  assert.equal(await transport.updateProgress!(msg, receipt!, completed), true);
+  assert.equal(sent[7].method, 'patch');
+  assert.equal(sent[7].path, '/open-apis/im/v1/messages/om_card');
+  const updated = JSON.parse((sent[7].body as { content: string }).content);
   assert.equal(updated.config.update_multi, true);
-  assert.deepEqual(updated.body.elements[0].text, { tag: 'plain_text', content: answer });
-  assert.equal(updated.body.elements[1].tag, 'collapsible_panel');
+  assert.deepEqual(updated.body.elements[0], {
+    tag: 'markdown',
+    content: '  **最终答复**\n\n- 第一项\n- &lt;at id=all>&lt;/at>',
+  });
+  assert.equal(updated.body.elements.length, 2);
+  const panel = updated.body.elements[1];
+  assert.equal(panel.tag, 'collapsible_panel');
+  assert.equal(panel.expanded, false);
+  assert.equal(panel.header.title.content, '已完成');
+  assert.equal(panel.elements.length, 2);
+  assert.deepEqual(panel.elements[0], {
+    tag: 'div',
+    text: { tag: 'plain_text', content: '网页搜索 · 飞书折叠面板 · 已完成' },
+  });
+  const inner = panel.elements[1];
+  assert.equal(inner.tag, 'collapsible_panel');
+  assert.equal(inner.expanded, false);
+  assert.equal(inner.header.title.content, '项目搜索 · progressCard · 已完成');
+  assert.deepEqual(inner.elements, [{ tag: 'div', text: { tag: 'plain_text', content: '范围：server' } }]);
   assert.equal(
-    await transport.updateProgress!(msg, receipt!, { ...view, answer: '文'.repeat(11000) }),
+    await transport.updateProgress!(msg, receipt!, { ...completed, answer: '文'.repeat(11000) }),
     false,
   );
-  assert.equal(sent.length, 7);
+  assert.equal(sent.length, 8);
   await transport.removeReaction!(msg, 'platform-reaction-id');
   await transport.removeNotice!(msg, { messageId: 'om_notice', chatId: msg.chatId });
   assert.deepEqual(
-    sent.slice(7).map(({ path, method }) => [method, path]),
+    sent.slice(8).map(({ path, method }) => [method, path]),
     [
       ['delete', '/open-apis/im/v1/messages/om_event/reactions/platform-reaction-id'],
       ['delete', '/open-apis/im/v1/messages/om_notice'],
@@ -166,5 +208,5 @@ test('飞书在原话题回复折叠卡片、原位更新、撤下回执，并�
   await transport.removeNotice!(msg, { messageId: 'om_notice', chatId: msg.chatId });
   await transport.stop();
   await assert.rejects(transport.acknowledge(msg, 'OK'), /连接已停止/);
-  assert.equal(sent.length, 11);
+  assert.equal(sent.length, 12);
 });

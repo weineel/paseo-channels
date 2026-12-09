@@ -88,23 +88,50 @@ export function feishuReply(message: Incoming, text: string, batch: string, inde
 }
 
 function progressCard(view: ProgressView) {
-  const paragraph = (content: string) => ({ tag: 'div', text: { tag: 'plain_text', content } });
-  const panel = {
+  const text = (content: string) => ({ tag: 'plain_text', content });
+  const paragraph = (content: string) => ({ tag: 'div', text: text(content) });
+  const panel = (title: string, elements: object[], elementId?: string) => ({
     tag: 'collapsible_panel',
-    element_id: 'progress',
+    element_id: elementId,
     expanded: false,
+    padding: '4px 0 0 0',
+    vertical_spacing: '4px',
     header: {
-      title: { tag: 'plain_text', content: view.title },
+      title: text(title),
       icon: { tag: 'standard_icon', token: 'right-small-ccm_outlined', size: '16px 16px' },
       icon_position: 'follow_text',
       icon_expanded_angle: 90,
     },
-    elements: [paragraph(view.details || view.title)],
-  };
+    elements,
+  });
+
+  const answer = view.answer
+    ?.trimEnd()
+    .replace(/^\s*\n/, '')
+    // Keep model-generated Feishu mention tags as text when rendering Markdown.
+    .replace(/<\/?at(?=[\s/>])/gi, (tag) => '&lt;' + tag.slice(1));
+  const calls = view.toolCalls?.calls ?? [];
+  const rows = calls.map((call) => {
+    const label = `${call.title} · ${call.status}`;
+    return call.detail ? panel(label, [paragraph(call.detail)]) : paragraph(label);
+  });
+  if (view.toolCalls?.omitted) {
+    rows.unshift(paragraph(`另有 ${view.toolCalls.omitted} 个较早的工具调用`));
+  }
+  const activity = view.title === '执行中' && view.toolCalls?.activeTitle;
+  const status = calls.length ? panel(view.title, rows, 'progress') : paragraph(view.title);
   return JSON.stringify({
     schema: '2.0',
     config: { update_multi: true },
-    body: { elements: view.answer ? [paragraph(view.answer), panel] : [panel] },
+    body: {
+      padding: '8px 12px',
+      vertical_spacing: '4px',
+      elements: [
+        ...(answer ? [{ tag: 'markdown', content: answer }] : []),
+        status,
+        ...(activity ? [paragraph(activity)] : []),
+      ],
+    },
   });
 }
 

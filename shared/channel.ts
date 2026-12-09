@@ -21,9 +21,20 @@ export interface ReplyReceipt {
   chatId?: string;
   threadId?: string;
 }
+export interface ProgressToolCall {
+  title: string;
+  status: string;
+  detail?: string;
+}
+export interface ProgressToolCalls {
+  calls: ProgressToolCall[];
+  omitted: number;
+  activeTitle?: string;
+}
 export interface ProgressView {
   title: string;
   details: string;
+  toolCalls?: ProgressToolCalls;
   answer?: string;
 }
 export type LookupProgress = (

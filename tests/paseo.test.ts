@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { PaseoHost } from '../server/paseo.ts';
 import { ActionError, ArchivedProjectWorkspaceError, CanceledTurnError, RouteReviewError } from '../server/errors.ts';
+import type { ProgressToolCalls } from '../shared/channel.ts';
 import type { Route } from '../shared/model.ts';
 
 test('回复一个已完成的 IM 消息时只取该回合的最终答复', async () => {
@@ -122,6 +123,119 @@ test('工具进度按本轮调用 ID 归并，最终快照更新状态，只显�
     ['执行中', '读取文件 · 执行中\nmy_lookup · 已取消\n工具 · 失败'],
     [undefined, '读取文件 · 已完成\nmy_lookup · 已取消\n工具 · 失败'],
   ]);
+});
+
+test('飞书进度按发生顺序显示可以区分的搜索动作和最终状态', async () => {
+  function search(callId: string, toolName: string, query: string, status: string) {
+    return {
+      turnId: 'owned',
+      item: { type: 'tool_call', name: toolName, callId, status, detail: { type: 'search', toolName, query } },
+    };
+  }
+  const page = {
+    agent: { status: 'idle' },
+    hasOlder: false,
+    entries: [
+      { turnId: 'owned', item: { type: 'user_message', clientMessageId: 'm', text: '请求' } },
+      search('a', 'web_search', '飞书折叠面板', 'running'),
+      search('b', 'grep', 'progressCard', 'failed'),
+      search('a', 'web_search', '飞书折叠面板', 'completed'),
+      { turnId: 'owned', item: { type: 'assistant_message', text: '最终答案' } },
+    ],
+  };
+  const api = { agents: { ref: () => ({ timeline: { refetch: async () => page } }) } };
+  const snapshots: unknown[] = [];
+  const result = await new PaseoHost({ api: api as never }).run('agent', 'm', '请求', true, {
+    includeToolDetails: true,
+    onProgress: async (...args) => { snapshots.push(args); },
+  });
+  assert.deepEqual(result, { text: '最终答案', turnId: 'owned' });
+  assert.deepEqual(snapshots, [[undefined, '搜索 · 已完成\n搜索 · 失败', {
+    calls: [
+      { title: '网页搜索 · 飞书折叠面板', status: '已完成' },
+      { title: '项目搜索 · progressCard', status: '失败' },
+    ],
+    omitted: 0,
+  }]]);
+});
+
+test('飞书只分享可辨认的操作摘要并省去私有工具参数和结果', async () => {
+  function tool(callId: string, name: string, detail: object) {
+    return { turnId: 'owned', item: { type: 'tool_call', name, callId, detail, status: 'completed' } };
+  }
+  const page = {
+    agent: { status: 'idle', cwd: '/fixture/project' },
+    hasOlder: false,
+    entries: [
+      { turnId: 'owned', item: { type: 'user_message', clientMessageId: 'm', text: '请求' } },
+      tool('1', 'git status --short', { type: 'shell', command: 'git status --short', output: '私有命令结果' }),
+      tool('2', 'Read', { type: 'read', filePath: '/fixture/project/server/progress.ts', offset: 20, limit: 5, content: '私有文件正文' }),
+      tool('3', 'Edit', { type: 'edit', filePath: 'server/paseo.ts', unifiedDiff: '私有差异' }),
+      tool('4', 'Write', { type: 'write', filePath: '/fixture/private/secret.json', content: '私有写入内容' }),
+      tool('5', 'Bash', { type: 'shell', command: 'curl --header Authorization:private-auth https://example.test', output: '私有网络结果' }),
+      tool('6', 'search', { type: 'search', query: 'sk-proj-sensitivefixture' }),
+      tool('7', 'Read confidential materials', { type: 'read', filePath: 'Read confidential materials' }),
+      tool('8', 'sk-proj-sensitivefixture', { type: 'unknown', input: '私有参数', output: '私有结果' }),
+      tool('9', 'search', { type: 'search', query: '012345' }),
+      tool('10', 'search', { type: 'search', query: '验证码 987654' }),
+      tool('11', 'Bash', { type: 'shell', command: 'rg needle source' }),
+      tool('12', 'Bash', { type: 'shell', command: 'git log --name-only --oneline --stat --check -- README.md' }),
+      { turnId: 'owned', item: { type: 'assistant_message', text: '最终答案' } },
+    ],
+  };
+  const api = { agents: { ref: () => ({ timeline: { refetch: async () => page } }) } };
+  const snapshots: unknown[] = [];
+  await new PaseoHost({ api: api as never }).run('agent', 'm', '请求', true, {
+    includeToolDetails: true,
+    onProgress: async (...args) => { snapshots.push(args); },
+  });
+  assert.deepEqual(snapshots, [[undefined, [
+    '执行命令 · 已完成', '读取文件 · 已完成', '编辑文件 · 已完成', '写入文件 · 已完成',
+    '执行命令 · 已完成', '搜索 · 已完成', '读取文件 · 已完成', '工具 · 已完成',
+    '搜索 · 已完成', '搜索 · 已完成', '执行命令 · 已完成', '执行命令 · 已完成',
+  ].join('\n'), {
+    calls: [
+      { title: '执行命令 · git status --short', status: '已完成' },
+      { title: '读取文件 · server/progress.ts', status: '已完成', detail: '起始位置 · 20\n读取上限 · 5' },
+      { title: '编辑文件 · server/paseo.ts', status: '已完成' },
+      { title: '写入文件 #4', status: '已完成' },
+      { title: '执行命令 #5', status: '已完成' },
+      { title: '搜索 #6', status: '已完成' },
+      { title: '读取文件 #7', status: '已完成' },
+      { title: '工具 #8', status: '已完成' },
+      { title: '搜索 #9', status: '已完成' },
+      { title: '搜索 #10', status: '已完成' },
+      { title: '执行命令 · rg … #11', status: '已完成' },
+      { title: '执行命令 · git log --name-only --oneline --stat --che… #12', status: '已完成',
+        detail: 'git log --name-only --oneline --stat --check' },
+    ],
+    omitted: 0,
+  }]]);
+});
+
+test('较早的工具调用仍在运行时，飞书继续显示该活动摘要', async () => {
+  const page = {
+    agent: { status: 'idle' },
+    entries: [
+      { turnId: 'owned', item: { type: 'user_message', clientMessageId: 'm', text: '请求' } },
+      { turnId: 'owned', item: { type: 'tool_call', name: 'grep', callId: 'first', status: 'running',
+        detail: { type: 'search', toolName: 'grep', query: 'progressCard' } } },
+      ...Array.from({ length: 12 }, (_, index) => ({
+        turnId: 'owned', item: { type: 'tool_call', name: 'Read', callId: `read${index}`, status: 'completed',
+          detail: { type: 'read', filePath: `test${index}.md` } },
+      })),
+      { turnId: 'owned', item: { type: 'assistant_message', text: '最终答案' } },
+    ],
+  };
+  const api = { agents: { ref: () => ({ timeline: { refetch: async () => page } }) } };
+  const snapshots: ProgressToolCalls[] = [];
+  await new PaseoHost({ api: api as never }).run('agent', 'm', '请求', true, {
+    includeToolDetails: true,
+    onProgress: async (_stage, _tools, calls) => { if (calls) snapshots.push(calls); },
+  });
+  assert.equal(snapshots[0]?.calls.length, 12);
+  assert.equal(snapshots[0]?.omitted, 1);
+  assert.equal(snapshots[0]?.activeTitle, '项目搜索 · progressCard');
 });
 
 test('仅匹配 agent 和回合的实时或持久取消标记可以终止请求，取消优先于残留助手文本', async () => {

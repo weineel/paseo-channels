@@ -8,7 +8,7 @@ import type { Connection } from '../shared/model.ts';
 import { RunProgress } from '../server/progress.ts';
 import { Store } from '../server/store.ts';
 
-function progressFixture(t: test.TestContext) {
+function progressFixture(t: test.TestContext, channel: Connection['channel'] = 'discord') {
   const dir = mkdtempSync(join(tmpdir(), 'channel-progress-'));
   let store = new Store(dir);
   t.after(() => {
@@ -18,13 +18,13 @@ function progressFixture(t: test.TestContext) {
   const settings: Connection = {
     id: 'b',
     name: 'bot',
-    channel: 'discord',
+    channel,
     enabled: true,
     groups: [],
     dmOverrides: [],
     route: { kind: 'agent', agentId: 'agent', share: false },
   };
-  store.save(settings, { token: 'fixture' });
+  store.save(settings, channel === 'feishu' ? { appId: 'fixture', appSecret: 'fixture' } : { token: 'fixture' });
   const message = {
     id: 'source',
     chatId: 'chat',
@@ -78,6 +78,64 @@ test('宿主首次确认时已完成，原进度消息直接显示答案和终�
     { title: '已接收', details: '已接收' },
     { title: '已完成', details: '已接收 → 已完成\n读取文件 · 已完成', answer: '答案' },
   ]);
+});
+
+test('飞书工具调用摘要更新后刷新原消息，重启续发答复时保留明细', async (t) => {
+  const fixture = progressFixture(t, 'feishu');
+  const views: ProgressView[] = [];
+  const transport: Transport = {
+    async start() {},
+    async stop() {},
+    async reply() {},
+    async startProgress() { return { messageId: 'card' }; },
+    async updateProgress(_message, receipt, view) {
+      assert.equal(receipt.messageId, 'card');
+      views.push(view);
+      return true;
+    },
+  };
+  const first = new RunProgress(fixture.job, transport, fixture.store, fixture.settings, () => {});
+  assert.ok(await first.start());
+  const initial = { calls: [{ title: '搜索 · 第 1 次', status: '执行中' }], omitted: 0 };
+  const updated = { calls: [{ title: '项目搜索 · progressCard', status: '执行中' }], omitted: 0 };
+  await first.observe('执行中', '搜索 · 执行中', initial);
+  await first.observe('执行中', '搜索 · 执行中', updated);
+  await first.observe('执行中', '搜索 · 执行中', updated);
+  assert.deepEqual(views.map((view) => view.toolCalls), [initial, updated]);
+
+  const store = fixture.restart();
+  const job = store.pending()[0];
+  const restored = new RunProgress(job, transport, store, fixture.settings, () => assert.ok(store.current(job)));
+  assert.ok(await restored.start());
+  assert.equal(await restored.finish('答复'), true);
+  assert.equal(views.at(-1)?.title, '已完成');
+  assert.equal(views.at(-1)?.answer, '答复');
+  assert.deepEqual(views.at(-1)?.toolCalls, updated);
+});
+
+test('旧版飞书任务恢复答复时保留已有工具状态', async (t) => {
+  const { job, settings, store } = progressFixture(t, 'feishu');
+  job.progress = {
+    stages: ['已接收', '执行中'],
+    tools: '另有 2 个较早的工具调用\n搜索 · 已完成\nunknown_name · 失败',
+    receipt: { messageId: 'card' },
+  };
+  let final: ProgressView | undefined;
+  const progress = new RunProgress(job, {
+    async start() {},
+    async stop() {},
+    async reply() {},
+    async updateProgress(_message, receipt, view) {
+      assert.equal(receipt.messageId, 'card');
+      final = view;
+      return true;
+    },
+  }, store, settings, () => {});
+  assert.ok(await progress.finish('答复'));
+  assert.deepEqual(final?.toolCalls, {
+    calls: [{ title: '搜索 #3', status: '已完成' }, { title: '工具 #4', status: '失败' }],
+    omitted: 2,
+  });
 });
 
 test('进度按回合持久化，重启后仍可查看同一条消息，超长答案只回退一次', async (t) => {
