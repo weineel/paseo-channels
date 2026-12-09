@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useRpc, type PluginSurfaceProps } from '@getpaseo/plugin/client';
 import {
   copyText,
+  Icon,
   SettingsAction,
   SettingsCard,
   SettingsInput,
@@ -31,6 +32,7 @@ import {
   removeRpc,
   saveRpc,
 } from '../shared/rpc.ts';
+import { ConnectionActions } from './connection-actions.tsx';
 import { normalizeConnection, readCredentials } from './form.ts';
 import { SettingsError, useSettingsTranslation } from './i18n.ts';
 import { useResource } from './resources.ts';
@@ -154,18 +156,74 @@ function Pairing({ bot }: { bot: PublicConnection }) {
   );
 }
 
+function ConnectionSection({
+  title,
+  backLabel,
+  onBack,
+  busy,
+  surface,
+  children,
+}: {
+  title: string;
+  backLabel: string;
+  onBack(): void;
+  busy: boolean;
+  surface: PluginSurfaceProps;
+  children: ReactNode;
+}) {
+  if (surface.layout.platform !== 'web') {
+    return <SettingsSection title={title}>{children}</SettingsSection>;
+  }
+  const { colors } = surface.theme;
+  return (
+    <section aria-label={title} style={{ marginBottom: 24 }}>
+      <header style={{ display: 'flex', alignItems: 'center', marginBottom: 8 }}>
+        <button
+          type="button"
+          aria-label={backLabel}
+          title={backLabel}
+          disabled={busy}
+          onClick={onBack}
+          style={{
+            display: 'grid',
+            placeItems: 'center',
+            width: 32,
+            height: 32,
+            flexShrink: 0,
+            marginInlineStart: -8,
+            padding: 0,
+            border: 0,
+            borderRadius: 6,
+            background: 'transparent',
+            cursor: busy ? 'default' : 'pointer',
+            opacity: busy ? 0.55 : 1,
+          }}
+        >
+          <Icon name="ArrowLeft" size={16} color={colors.foregroundMuted} />
+        </button>
+        <h2 style={{ margin: 0, fontSize: 13, fontWeight: 500, color: colors.foregroundMuted }}>
+          {title}
+        </h2>
+      </header>
+      {children}
+    </section>
+  );
+}
+
 function ConnectionEditor({
   initial,
   current,
   revision,
   close,
   onSaved,
+  surface,
 }: {
   initial: Connection;
   current?: PublicConnection;
   revision?: string;
   close(): void;
   onSaved(): void;
+  surface: PluginSurfaceProps;
 }) {
   const { t, locale } = useSettingsTranslation();
   const [draft, setDraft] = useState<Connection>(initial);
@@ -244,9 +302,15 @@ function ConnectionEditor({
     }
   }
 
-  return (
+  const fields = (
     <>
-      <SettingsSection title={current ? current.name : t('newBotConnection')}>
+      <ConnectionSection
+        title={current ? current.name : t('newBotConnection')}
+        backLabel={t('returnToList')}
+        onBack={close}
+        busy={busy}
+        surface={surface}
+      >
         <SettingsCard>
           <SettingsSelect
             label={t('channel')}
@@ -297,7 +361,7 @@ function ConnectionEditor({
           )}
           {current && <Pairing bot={current} />}
         </SettingsCard>
-      </SettingsSection>
+      </ConnectionSection>
       <SettingsSection title={t('botCredentials')}>
         <SettingsCard>
           {!!current?.lastUnconfirmed && (
@@ -352,52 +416,29 @@ function ConnectionEditor({
         saved={Boolean(current)}
         onEditing={setEditingRule}
       />
-      <SettingsSection title={t('connectionActions')}>
-        <SettingsCard>
-          {error && <SettingsRow label={error.translate(t)} />}
-          <SettingsAction
-            label={editingRule ? t('finishEditingRule') : t('applySettings')}
-            actionLabel={t('saveConnection')}
-            disabled={busy || editingRule}
-            onPress={() => void submit('save')}
-          />
-          <SettingsAction
-            label={t('discardChanges')}
-            actionLabel={t('returnToList')}
-            disabled={busy}
-            onPress={close}
-          />
-          {current &&
-            (confirmDelete ? (
-              <>
-                <SettingsAction
-                  label={t('removeConnectionHint')}
-                  actionLabel={t('confirmRemove')}
-                  disabled={busy}
-                  onPress={() => void submit('remove')}
-                />
-                <SettingsAction
-                  label={t('keepConnection')}
-                  actionLabel={t('cancelRemoval')}
-                  disabled={busy}
-                  onPress={() => setConfirmDelete(false)}
-                />
-              </>
-            ) : (
-              <SettingsAction
-                label={t('removeConnection')}
-                actionLabel={t('remove')}
-                disabled={busy}
-                onPress={() => setConfirmDelete(true)}
-              />
-            ))}
-        </SettingsCard>
-      </SettingsSection>
+    </>
+  );
+
+  return (
+    <>
+      {surface.layout.platform === 'web' ? <div>{fields}</div> : fields}
+      <ConnectionActions
+        surface={surface}
+        busy={busy}
+        editingRule={editingRule}
+        existing={Boolean(current)}
+        confirmingRemoval={confirmDelete}
+        setConfirmingRemoval={setConfirmDelete}
+        error={error?.translate(t)}
+        onBack={close}
+        onSave={() => void submit('save')}
+        onRemove={() => void submit('remove')}
+      />
     </>
   );
 }
 
-function SettingsContent() {
+function SettingsContent({ surface }: { surface: PluginSurfaceProps }) {
   const { t } = useSettingsTranslation();
   const list = useRpc(listRpc);
   const state = useResource(
@@ -424,6 +465,7 @@ function SettingsContent() {
         current={state.data?.find((bot) => bot.id === editing.id) ?? original}
         close={close}
         onSaved={close}
+        surface={surface}
       />
     );
   return (
@@ -449,6 +491,6 @@ function SettingsContent() {
   );
 }
 
-export function ChannelSettings({ host }: PluginSurfaceProps) {
-  return <SettingsContent key={host.id} />;
+export function ChannelSettings(surface: PluginSurfaceProps) {
+  return <SettingsContent key={surface.host.id} surface={surface} />;
 }

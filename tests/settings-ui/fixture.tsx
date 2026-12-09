@@ -20,6 +20,25 @@ const translations = new PluginTranslationRuntime({
     return () => observer.disconnect();
   },
 });
+const surface: PluginSurfaceProps = {
+  host: { id: 'host', label: 'Test host' },
+  layout: { platform: 'web', compact: true },
+  theme: {
+    colors: {
+      surface0: '#ffffff',
+      surface1: '#f6f6f6',
+      surface2: '#eaeaea',
+      border: '#dedede',
+      foreground: '#171717',
+      foregroundMuted: '#525252',
+      accent: '#1d4ed8',
+      accentForeground: '#ffffff',
+      statusSuccess: '#166534',
+      statusWarning: '#854d0e',
+      statusDanger: '#b91c1c',
+    },
+  },
+};
 if (fixture === 'legacy-feishu' || fixture === 'route-review') {
   rows.set('legacy', {
     id: 'legacy',
@@ -99,7 +118,7 @@ createRoot(root).render(
     }}
   >
     <PluginTranslationProvider runtime={translations}>
-      <ChannelSettings {...({ host: { id: 'host' } } as PluginSurfaceProps)} />
+      <ChannelSettings {...surface} />
     </PluginTranslationProvider>
   </PluginRpcProvider>,
 );

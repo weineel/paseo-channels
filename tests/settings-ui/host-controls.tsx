@@ -2,6 +2,10 @@ import type { ComponentProps } from 'react';
 import type * as ui from '@getpaseo/plugin/client/ui';
 
 // The harness supplies the host-owned widgets; all plugin screen logic and the RPC client are real.
+export function Icon({ name, size }: ComponentProps<typeof ui.Icon>) {
+  return <span aria-hidden="true" data-host-icon={name} style={{ width: size, height: size }} />;
+}
+
 export function SettingsSection({ title, children }: ComponentProps<typeof ui.SettingsSection>) {
   return (
     <section aria-label={title}>

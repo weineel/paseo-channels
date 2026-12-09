@@ -8,6 +8,7 @@ async function openSettings(
   browser: Browser,
   fixture: 'empty' | 'legacy-feishu' | 'route-review' = 'empty',
   locale = 'zh-CN',
+  { hostDetails = false } = {},
 ) {
   const controls = fileURLToPath(new URL('./settings-ui/host-controls.tsx', import.meta.url));
   const client = fileURLToPath(new URL('./settings-ui/client.ts', import.meta.url));
@@ -29,7 +30,21 @@ async function openSettings(
     ],
   });
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
-  await page.setContent(`<div id="root" data-fixture="${fixture}" data-locale="${locale}"></div>`);
+  const plugin = `<div id="root" data-fixture="${fixture}" data-locale="${locale}"></div>`;
+  await page.setContent(
+    hostDetails
+      ? `<style>body { margin: 0; }</style>
+        <div data-testid="settings-detail-scroll-body" style="height: 100vh; overflow-y: auto">
+          <div style="display: flex; flex-direction: column; gap: 12px; padding: 0 12px 12px">
+            <div style="display: contents">${plugin}</div>
+            <section aria-label="插件详情">
+              <h2>详情</h2>
+              <dl><dt>来源</dt><dd>插件市场</dd></dl>
+            </section>
+          </div>
+        </div>`
+      : plugin,
+  );
   await page.addScriptTag({ content: outputFiles[0].text });
   return page;
 }
@@ -130,6 +145,97 @@ test('settings saves credentials write-only, validates provider options and rout
   }
 });
 
+test('editor title offers a back arrow and bottom actions stay pinned until after host details', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'legacy-feishu', 'zh-CN', { hostDetails: true });
+    const viewport = { width: 390, height: 300 };
+    await page.setViewportSize(viewport);
+    const actions = page.getByRole('region', { name: '连接操作' });
+    const scrollBody = page.getByTestId('settings-detail-scroll-body');
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const arrowIcon = page.locator('[data-host-icon="ArrowLeft"]');
+    const headerBack = button('返回连接列表').filter({ has: arrowIcon });
+    const connectionList = page.getByRole('region', { name: '机器人连接' });
+    await button('编辑').click();
+    const title = page.getByRole('heading', { name: '已有的飞书机器人', exact: true });
+    await expect(title).toBeVisible();
+    await expect(headerBack).toHaveText('');
+    const titleBox = await title.boundingBox();
+    const arrowBox = await headerBack.boundingBox();
+    const iconBox = await arrowIcon.boundingBox();
+    const sectionBox = await page.getByRole('region', { name: '已有的飞书机器人', exact: true }).boundingBox();
+    assert.ok(titleBox && arrowBox && iconBox && sectionBox);
+    expect(iconBox.x).toBeCloseTo(sectionBox.x, 0);
+    expect(titleBox.x - (iconBox.x + iconBox.width)).toBeCloseTo(8, 0);
+    expect(arrowBox.width).toBeGreaterThanOrEqual(32);
+    expect(arrowBox.x + arrowBox.width).toBeLessThanOrEqual(titleBox.x);
+    expect(arrowBox.y + arrowBox.height / 2).toBeCloseTo(titleBox.y + titleBox.height / 2, 0);
+    await headerBack.click();
+    await expect(connectionList).toBeVisible();
+
+    await button('编辑').click();
+    await expect(actions.getByRole('button')).toHaveText(['移除', '返回连接列表', '保存连接']);
+    await scrollBody.evaluate((body) => body.scrollTo({ top: 0, behavior: 'instant' }));
+
+    const [first, second, last] = await actions.getByRole('button').evaluateAll((buttons) =>
+      buttons.map((item) => {
+        const { x, right, y, height } = item.getBoundingClientRect();
+        return { x, right, centerY: y + height / 2 };
+      }),
+    );
+    const bar = await actions.boundingBox();
+    assert.ok(bar);
+    expect(first.right).toBeLessThanOrEqual(second.x);
+    expect(second.right).toBeLessThanOrEqual(last.x);
+    expect(first.centerY).toBeCloseTo(second.centerY, 0);
+    expect(second.centerY).toBeCloseTo(last.centerY, 0);
+    expect(first.x - bar.x).toBeLessThan(24);
+    expect(bar.x + bar.width - last.right).toBeLessThan(24);
+    expect(second.x - first.right).toBeGreaterThan(last.x - second.right);
+    expect(Math.abs(bar.y + bar.height - viewport.height)).toBeLessThan(16);
+
+    const scrollTop = await scrollBody.evaluate((body) => {
+      const scrollRange = body.scrollHeight - body.clientHeight;
+      body.scrollTo({ top: scrollRange / 2, behavior: 'instant' });
+      return body.scrollTop;
+    });
+    expect(scrollTop).toBeGreaterThan(0);
+    const scrolledBar = await actions.boundingBox();
+    assert.ok(scrolledBar);
+    expect(scrolledBar.y).toBeCloseTo(bar.y, 0);
+    await expect(actions.getByRole('button', { name: '保存连接' })).toBeInViewport();
+
+    await scrollBody.evaluate((body) => body.scrollTo({ top: body.scrollHeight, behavior: 'instant' }));
+    const details = page.getByRole('region', { name: '插件详情' });
+    await expect(details.getByText('来源')).toBeInViewport();
+    await expect(actions).toBeInViewport({ ratio: 1 });
+    const detailsAtEnd = await details.boundingBox();
+    const barAtEnd = await actions.boundingBox();
+    assert.ok(detailsAtEnd && barAtEnd);
+    expect(barAtEnd.y).toBeGreaterThanOrEqual(detailsAtEnd.y + detailsAtEnd.height);
+
+    await button('移除').click();
+    await expect(actions.getByRole('button')).toHaveText(['取消移除', '确认移除']);
+    await button('取消移除').click();
+    await expect(button('移除')).toBeVisible();
+    await button('移除').click();
+    await button('确认移除').click();
+    await expect(button('编辑')).toHaveCount(0);
+
+    await button('新建连接').click();
+    await expect(actions.getByRole('button')).toHaveCount(2);
+    await expect(button('移除')).toHaveCount(0);
+    await expect(button('保存连接')).toBeInViewport();
+    await expect(page.getByRole('heading', { name: '新建机器人连接' })).toBeVisible();
+    await headerBack.click();
+    await expect(connectionList).toBeVisible();
+    assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
+
 test('legacy Feishu connections persist independent receipt and completion settings', async () => {
   const browser = await chromium.launch();
   try {
@@ -161,7 +267,7 @@ test('legacy Feishu connections persist independent receipt and completion setti
     await button('编辑').click();
     await expect(completion).not.toBeChecked();
     await expect(field('回应表情')).toHaveValue('THINKING');
-    await button('返回连接列表').click();
+    await page.getByRole('region', { name: '连接操作' }).getByRole('button', { name: '返回连接列表' }).click();
     await button('新建连接').click();
     for (const channel of ['dingtalk', 'discord', 'telegram']) {
       await field('渠道').selectOption(channel);
@@ -236,7 +342,7 @@ test('an unavailable bound workspace prompts its owner to reselect the destinati
     await button('编辑').click();
     const destinations = page.getByRole('region', { name: '默认消息去向' });
     await expect(destinations.getByText(warning, { exact: false })).toBeVisible();
-    await button('返回连接列表').click();
+    await page.getByRole('region', { name: '连接操作' }).getByRole('button', { name: '返回连接列表' }).click();
     await button('新建连接').click();
     await expect(page.getByText(warning, { exact: false })).toHaveCount(0);
   } finally {
