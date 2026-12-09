@@ -21,6 +21,7 @@ export const route = z.discriminatedUnion('kind', [
 export const group = z.object({
   chatId: id,
   members: z.array(id),
+  accessMode: z.enum(['allowlist', 'blocklist']).optional(),
   separateThreads: z.boolean(),
   route: route.optional(),
 });

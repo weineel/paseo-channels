@@ -24,6 +24,7 @@ export function SettingsInput(props: ComponentProps<typeof ui.SettingsInput>) {
   return (
     <label>
       {props.label}
+      {props.hint && <small>{props.hint}</small>}
       <input
         aria-label={props.label}
         type={props.secureTextEntry ? 'password' : 'text'}

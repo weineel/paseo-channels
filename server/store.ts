@@ -71,11 +71,12 @@ function destination(config: Connection, owner: string | null, msg: Incoming) {
   const group = config.groups.find((g) => g.chatId === msg.chatId);
   if (!owner || !config.enabled) return;
   if (msg.kind === 'dm' && msg.senderId !== owner) return;
-  if (
-    msg.kind === 'group' &&
-    (!msg.mentioned || !group || (msg.senderId !== owner && !group.members.includes(msg.senderId)))
-  )
-    return;
+  if (msg.kind === 'group') {
+    if (!msg.mentioned || !group) return;
+    const listed = group.members.includes(msg.senderId);
+    const allowed = group.accessMode === 'blocklist' ? !listed : msg.senderId === owner || listed;
+    if (!allowed) return;
+  }
   const route =
     (msg.kind === 'dm'
       ? config.dmOverrides.find((d) => d.senderId === msg.senderId)?.route

@@ -70,7 +70,7 @@ test('settings saves credentials write-only, validates provider options and rout
     await expect(page.getByText('12345678', { exact: false })).toBeVisible();
     await button('添加群').click();
     await field('选择最近的群').selectOption('oc_test');
-    await field('从近期发送者中添加').selectOption('ou_test');
+    await field('从近期发送者中添加到白名单').selectOption('ou_test');
     await page.getByLabel('每个话题独立会话').check();
     await button('应用规则').click();
     await button('保存连接').click();
@@ -145,6 +145,49 @@ test('legacy Feishu connections persist independent receipt and completion setti
       await expect(field('回应表情')).toHaveCount(0);
       await expect(completion).toHaveCount(0);
     }
+    assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('group access modes preserve members and an empty blocklist allows everyone in that group', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'legacy-feishu');
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const field = (name: string) => page.getByLabel(name, { exact: true });
+    const groups = page.getByRole('region', { name: '已启用的群' });
+    const editGroup = () => groups.getByRole('button', { name: '编辑', exact: true }).click();
+    await button('编辑').click();
+    await expect(groups.getByText('白名单 · 已列入 1 人', { exact: false })).toBeVisible();
+    await editGroup();
+    await expect(field('群授权模式')).toHaveValue('allowlist');
+    await expect(field('允许调用的成员 ID')).toHaveValue('ou_saved');
+    await expect(page.getByText(/仅连接所有者和名单内成员可在本群 @ 机器人/)).toBeVisible();
+    await field('群授权模式').selectOption('blocklist');
+    await expect(field('禁止调用的成员 ID')).toHaveValue('ou_saved');
+    await field('从近期发送者中添加到黑名单').selectOption('ou_test');
+    await expect(field('禁止调用的成员 ID')).toHaveValue('ou_saved, ou_test');
+    await expect(page.getByText(/名单内成员（包括连接所有者）不能在本群调用/)).toBeVisible();
+    await field('群授权模式').selectOption('allowlist');
+    await expect(field('允许调用的成员 ID')).toHaveValue('ou_saved, ou_test');
+    await field('群授权模式').selectOption('blocklist');
+    await button('应用规则').click();
+    await button('保存连接').click();
+    await button('编辑').click();
+    await expect(groups.getByText('黑名单 · 已禁止 2 人', { exact: false })).toBeVisible();
+    await editGroup();
+    await expect(field('群授权模式')).toHaveValue('blocklist');
+    await expect(field('禁止调用的成员 ID')).toHaveValue('ou_saved, ou_test');
+    await field('禁止调用的成员 ID').fill('');
+    await button('应用规则').click();
+    await button('保存连接').click();
+    await button('编辑').click();
+    await expect(groups.getByText('黑名单 · 所有群成员均可调用', { exact: false })).toBeVisible();
+    await editGroup();
+    await expect(field('群授权模式')).toHaveValue('blocklist');
+    await expect(field('禁止调用的成员 ID')).toHaveValue('');
     assert.deepEqual(await page.pageErrors(), []);
   } finally {
     await browser.close();

@@ -82,6 +82,52 @@ test('两个机器人同群同消息标识各自授权，独立话题复用绑�
   assert.equal(keys[0], keys[2]);
   assert.equal(new Set(keys).size, 3);
 });
+
+test('群黑名单仅排除名单中的调用者，旧规则仍按白名单处理', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'channel-group-access-'));
+  let store = new Store(dir);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { force: true, recursive: true });
+  });
+  const group = { chatId: 'test-group', members: ['invited'], separateThreads: false };
+  const saved = { ...bot, groups: [group] };
+  const msg: Incoming = {
+    ...dm,
+    kind: 'group',
+    chatId: group.chatId,
+    senderId: 'member',
+    mentioned: true,
+  };
+  store.save(saved, { appId: 'fixture', appSecret: 'test-only' });
+  assert.equal(store.accept(bot.id, { ...dm, text: store.pair(bot.id).code }), 'paired');
+  assert.equal(store.accept(bot.id, msg), undefined);
+  assert.equal(store.accept(bot.id, { ...msg, id: 'legacy', senderId: 'invited' }), 'queued');
+
+  const blocklist = { ...group, accessMode: 'blocklist' as const, members: [] };
+  store.save({ ...saved, groups: [blocklist] });
+  assert.equal(store.accept(bot.id, msg), 'queued');
+  assert.equal(store.accept(bot.id, { ...msg, id: 'unnamed-mention', mentioned: false }), undefined);
+  assert.equal(store.accept(bot.id, { ...msg, id: 'other-chat', chatId: 'other-chat' }), undefined);
+  assert.equal(store.accept(bot.id, { ...dm, senderId: 'member' }), undefined);
+
+  store.save({ ...saved, groups: [{ ...blocklist, members: ['member', 'owner'] }] });
+  const queued = store.pending().find((job) => job.message.id === msg.id)!;
+  assert.equal(store.current(queued), false);
+  assert.equal(store.accept(bot.id, { ...msg, id: 'blocked' }), undefined);
+  assert.equal(store.accept(bot.id, { ...msg, id: 'owner-blocked', senderId: 'owner' }), undefined);
+  assert.equal(store.accept(bot.id, { ...dm, id: 'owner-dm' }), 'queued');
+
+  store.close();
+  store = new Store(dir);
+  assert.equal(store.list()[0].groups[0].accessMode, 'blocklist');
+  assert.equal(store.accept(bot.id, { ...msg, id: 'still-blocked' }), undefined);
+  assert.equal(
+    store.accept(bot.id, { ...msg, id: 'someone-else', senderId: 'another-member' }),
+    'queued',
+  );
+});
+
 test('配对码限时且限连接，已用的配对码无法转移所有者', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'channel-pair-'));
   const store = new Store(dir);

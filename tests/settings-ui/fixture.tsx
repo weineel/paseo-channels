@@ -13,7 +13,10 @@ if (fixture === 'legacy-feishu' || fixture === 'route-review') {
     channel: 'feishu',
     name: '已有的飞书机器人',
     enabled: false,
-    groups: [],
+    groups:
+      fixture === 'legacy-feishu'
+        ? [{ chatId: 'oc_test', members: ['ou_saved'], separateThreads: false }]
+        : [],
     dmOverrides: [],
     revision: 'legacy',
     owner: null,

@@ -6,6 +6,7 @@ import {
   SettingsInput,
   SettingsRow,
   SettingsSection,
+  SettingsSelect,
   SettingsSwitch,
 } from '@getpaseo/plugin/client/ui';
 import type { Catalog, Connection, Route } from '../shared/model.ts';
@@ -20,6 +21,14 @@ type Rule = { tag: 'group'; index: number; group: Group } | { tag: 'dm'; index: 
 
 function splitIds(text: string) {
   return [...new Set(text.split(/[\s,，]+/).filter(Boolean))];
+}
+
+function groupAccessSummary(group: Group) {
+  const count = group.members.length;
+  if (group.accessMode === 'blocklist') {
+    return count ? `黑名单 · 已禁止 ${count} 人` : '黑名单 · 所有群成员均可调用';
+  }
+  return count ? `白名单 · 已列入 ${count} 人` : '白名单 · 仅连接所有者可调用';
 }
 
 export function Rules({
@@ -83,13 +92,13 @@ export function Rules({
               <SettingsAction
                 key={group.chatId + index}
                 label={group.chatId}
-                hint={`已选成员 ${group.members.length} 人`}
+                hint={groupAccessSummary(group)}
                 actionLabel="编辑"
                 onPress={() => open({ tag: 'group', index, group })}
               />
             ))}
             <SettingsAction
-              label="群与允许调用的成员"
+              label="群授权规则"
               actionLabel="添加群"
               onPress={() =>
                 open({
@@ -144,6 +153,7 @@ export function Rules({
   const setGroup = (partial: Partial<Group>) => {
     if (rule.tag === 'group') setRule({ ...rule, group: { ...rule.group, ...partial } });
   };
+  const blocklist = rule.tag === 'group' && rule.group.accessMode === 'blocklist';
   return (
     <SettingsSection title={rule.tag === 'group' ? '编辑群规则' : '编辑私聊去向'}>
       <SettingsCard>
@@ -174,16 +184,29 @@ export function Rules({
               initialValue={rule.group.chatId}
               onChangeText={(chatId) => setGroup({ chatId })}
             />
+            <SettingsSelect
+              label="群授权模式"
+              value={rule.group.accessMode ?? 'allowlist'}
+              options={[
+                { value: 'allowlist', label: '白名单' },
+                { value: 'blocklist', label: '黑名单' },
+              ]}
+              onValueChange={(accessMode) => setGroup({ accessMode })}
+            />
             <SettingsInput
               key={`members-${inputVersion}`}
-              label="允许调用的成员 ID"
-              hint="连接所有者可在此群调用。其他成员的发送者 ID 以逗号分隔。"
+              label={blocklist ? '禁止调用的成员 ID' : '允许调用的成员 ID'}
+              hint={
+                blocklist
+                  ? '留空时，所有群成员均可 @ 机器人。名单内成员（包括连接所有者）不能在本群调用。多个 ID 用逗号分隔。'
+                  : '仅连接所有者和名单内成员可在本群 @ 机器人。多个 ID 用逗号分隔。'
+              }
               initialValue={rule.group.members.join(', ')}
               onChangeText={(text) => setGroup({ members: splitIds(text) })}
             />
             {!!members.length && (
               <Picker
-                label="从近期发送者中添加"
+                label={blocklist ? '从近期发送者中添加到黑名单' : '从近期发送者中添加到白名单'}
                 choices={members.map((id) => ({ id, name: id }))}
                 value=""
                 onChange={(id) => {
