@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { PaseoHost } from '../server/paseo.ts';
+import { RouteReviewError } from '../server/errors.ts';
 import type { Route } from '../shared/model.ts';
 
 const exec = promisify(execFile);
@@ -150,6 +151,6 @@ test(
     );
     assert.match(follow.text, /CHANNEL-COLD-42/);
     await cli('workspace', 'archive', binding.workspaceId);
-    await assert.rejects(host.resolve(route, '已归档', key, binding), /归档|不可用/);
+    await assert.rejects(host.resolve(route, '已归档', key, binding), RouteReviewError);
   },
 );

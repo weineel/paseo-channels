@@ -4,7 +4,10 @@ import { fileURLToPath, URL } from 'node:url';
 import { build } from 'esbuild';
 import { chromium, expect, type Browser } from '@playwright/test';
 
-async function openSettings(browser: Browser, legacyFeishu = false) {
+async function openSettings(
+  browser: Browser,
+  fixture: 'empty' | 'legacy-feishu' | 'route-review' = 'empty',
+) {
   const controls = fileURLToPath(new URL('./settings-ui/host-controls.tsx', import.meta.url));
   const client = fileURLToPath(
     new URL('../node_modules/@getpaseo/plugin/dist/client/rpc-context.js', import.meta.url),
@@ -27,7 +30,7 @@ async function openSettings(browser: Browser, legacyFeishu = false) {
     ],
   });
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
-  await page.setContent(`<div id="root" data-legacy-feishu="${legacyFeishu}"></div>`);
+  await page.setContent(`<div id="root" data-fixture="${fixture}"></div>`);
   await page.addScriptTag({ content: outputFiles[0].text });
   return page;
 }
@@ -106,7 +109,7 @@ test('settings saves credentials write-only, validates provider options and rout
 test('legacy Feishu connections persist independent receipt and completion settings', async () => {
   const browser = await chromium.launch();
   try {
-    const page = await openSettings(browser, true);
+    const page = await openSettings(browser, 'legacy-feishu');
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     const field = (name: string) => page.getByLabel(name, { exact: true });
     await button('编辑').click();
@@ -143,6 +146,25 @@ test('legacy Feishu connections persist independent receipt and completion setti
       await expect(completion).toHaveCount(0);
     }
     assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('an unavailable bound workspace prompts its owner to reselect the destination in settings', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'route-review');
+    const warning = '有消息去向不可用，请重新选择。';
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const list = page.getByRole('region', { name: '机器人连接' });
+    await expect(list.getByRole('alert')).toHaveText(warning);
+    await button('编辑').click();
+    const destinations = page.getByRole('region', { name: '默认消息去向' });
+    await expect(destinations.getByText(warning, { exact: false })).toBeVisible();
+    await button('返回连接列表').click();
+    await button('新建连接').click();
+    await expect(page.getByText(warning, { exact: false })).toHaveCount(0);
   } finally {
     await browser.close();
   }

@@ -45,6 +45,7 @@ type BotRow = {
   hasCredentials: number;
   revision: string;
   lastUnconfirmed?: number;
+  needsRouteReview?: number;
 };
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 const identity = (route: Route) =>
@@ -53,6 +54,18 @@ const identity = (route: Route) =>
     : route.kind === 'workspace'
       ? 'workspace:' + route.workspaceId
       : 'project:' + route.projectId;
+
+function scopeRoute(config: Connection, kind: string, who: string) {
+  const rule =
+    kind === 'group'
+      ? config.groups.find((g) => g.chatId === who)
+      : config.dmOverrides.find((d) => d.senderId === who);
+  return {
+    route: kind === 'group' && !rule ? undefined : (rule?.route ?? config.route),
+    override: Boolean(rule?.route),
+    separateThreads: rule && 'separateThreads' in rule && rule.separateThreads,
+  };
+}
 
 function destination(config: Connection, owner: string | null, msg: Incoming) {
   const group = config.groups.find((g) => g.chatId === msg.chatId);
@@ -95,6 +108,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS identities (bot TEXT PRIMARY KEY REFERENCES bots ON DELETE CASCADE,channel TEXT NOT NULL,remote TEXT NOT NULL,UNIQUE(channel,remote));
       CREATE TABLE IF NOT EXISTS discoveries (bot TEXT REFERENCES bots ON DELETE CASCADE,chat TEXT,sender TEXT,name TEXT,seen INTEGER,PRIMARY KEY(bot,chat,sender));
       CREATE TABLE IF NOT EXISTS bindings (bot TEXT REFERENCES bots ON DELETE CASCADE,scope TEXT,destination TEXT,key TEXT UNIQUE,target TEXT,shared INTEGER,PRIMARY KEY(bot,scope));
+      CREATE TABLE IF NOT EXISTS route_issues (binding_key TEXT PRIMARY KEY REFERENCES bindings(key) ON DELETE CASCADE);
       CREATE TABLE IF NOT EXISTS jobs (${jobColumns});
       CREATE TABLE IF NOT EXISTS reply_issues (bot TEXT PRIMARY KEY REFERENCES bots ON DELETE CASCADE, last_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS deliveries (seq INTEGER PRIMARY KEY REFERENCES jobs ON DELETE CASCADE,summary TEXT NOT NULL);
@@ -144,7 +158,10 @@ export class Store {
     return (
       this.db
         .prepare(
-          'SELECT spec,owner,revision,credentials IS NOT NULL AS hasCredentials,(SELECT last_at FROM reply_issues WHERE bot=bots.id) AS lastUnconfirmed FROM bots ORDER BY rowid',
+          `SELECT spec,owner,revision,credentials IS NOT NULL AS hasCredentials,
+            (SELECT last_at FROM reply_issues WHERE bot=bots.id) AS lastUnconfirmed,
+            EXISTS (SELECT 1 FROM bindings JOIN route_issues ON binding_key=key WHERE bot=bots.id) AS needsRouteReview
+          FROM bots ORDER BY rowid`,
         )
         .all() as unknown as BotRow[]
     ).map((row) => {
@@ -153,6 +170,7 @@ export class Store {
         ...spec,
         revision: row.revision,
         lastUnconfirmed: row.lastUnconfirmed ?? undefined,
+        needsRouteReview: row.needsRouteReview ? true : undefined,
         owner: row.owner,
         hasCredentials: !!row.hasCredentials,
         status: spec.enabled ? 'connecting' : 'disabled',
@@ -226,19 +244,24 @@ export class Store {
         )
         .run(config.id, JSON.stringify(config), updated ? JSON.stringify(updated) : null, randomUUID());
       if (verifiedIdentity) this.identify(config.id, config.channel, verifiedIdentity.remote);
-      if (old) this.releaseChangedBindings(config);
+      if (old) this.releaseChangedBindings(config, connection.parse(JSON.parse(old.spec)));
     });
   }
-  private releaseChangedBindings(config: Connection) {
-    const rows = this.db.prepare('SELECT scope,destination FROM bindings WHERE bot=?').all(config.id);
+  private releaseChangedBindings(config: Connection, previous: Connection) {
+    const rows = this.db
+      .prepare(`SELECT scope,destination,binding_key AS flagged
+        FROM bindings LEFT JOIN route_issues ON binding_key=key WHERE bot=?`)
+      .all(config.id);
     for (const row of rows) {
       const [kind, who, thread] = JSON.parse(String(row.scope));
-      const override = config.groups.find((g) => g.chatId === who);
-      const route =
-        kind === 'dm'
-          ? (config.dmOverrides.find((d) => d.senderId === who)?.route ?? config.route)
-          : override && (override.route ?? config.route);
-      if (!route || identity(route) !== row.destination || (thread && !override?.separateThreads)) {
+      const next = scopeRoute(config, kind, who);
+      const { route } = next;
+      const old = row.flagged ? scopeRoute(previous, kind, who) : undefined;
+      const corrected =
+        old && (next.override !== old.override || JSON.stringify(route) !== JSON.stringify(old.route));
+      if (
+        !route || identity(route) !== row.destination || (thread && !next.separateThreads) || corrected
+      ) {
         this.db.prepare('DELETE FROM bindings WHERE bot=? AND scope=?').run(config.id, row.scope);
       } else if (route.kind === 'agent') {
         this.db
@@ -399,6 +422,7 @@ export class Store {
           .run(JSON.stringify(target), +shared, key, job.bot, job.scope).changes
       )
         throw new ActionError('消息去向已改变。');
+      this.db.prepare('DELETE FROM route_issues WHERE binding_key=?').run(key);
       job.target = target;
       this.update(job);
     });
@@ -407,6 +431,26 @@ export class Store {
     return this.db
       .prepare('UPDATE jobs SET data=? WHERE seq=? AND data IS NOT NULL')
       .run(JSON.stringify(job), job.seq).changes;
+  }
+  saveRouteFailure(job: Job, bindingKey?: string) {
+    return this.atomic(() => {
+      const route = this.currentRoute(job);
+      if (!route || (job.target && !this.current(job))) return false;
+      if (!job.target && !job.started && JSON.stringify(job.route) !== JSON.stringify(route)) {
+        job.route = route;
+        delete job.failed;
+        delete job.answer;
+        this.update(job);
+        return false;
+      }
+      const binding = this.db
+        .prepare('SELECT key FROM bindings WHERE bot=? AND scope=?')
+        .get(job.bot, job.scope);
+      if (!binding || (bindingKey && binding.key !== bindingKey)) return false;
+      this.db.prepare('INSERT OR IGNORE INTO route_issues(binding_key) VALUES(?)').run(binding.key);
+      this.update(job);
+      return true;
+    });
   }
   private recordIssue(bot: string) {
     this.db.prepare('INSERT OR REPLACE INTO reply_issues(bot,last_at) VALUES(?,?)').run(bot, Date.now());

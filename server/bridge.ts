@@ -1,5 +1,5 @@
 import { setTimeout, setInterval, clearInterval, clearTimeout } from 'node:timers';
-import { ActionError } from './errors.ts';
+import { ActionError, RouteReviewError } from './errors.ts';
 import { credentialIdentity } from '../shared/channel-fields.ts';
 import type { Channel, ChannelAdapter, Credentials, ReplyStage, Transport } from '../shared/channel.ts';
 import {
@@ -231,7 +231,8 @@ export class Bridge {
       if (error instanceof ActionError) {
         job.failed = true;
         job.answer = error.publicMessage;
-        this.store.update(job);
+        if (error instanceof RouteReviewError) this.store.saveRouteFailure(job, binding.key);
+        else this.store.update(job);
       } else {
         this.waiting.set(job.seq, Date.now() + 5000);
       }
@@ -288,6 +289,7 @@ export class Bridge {
       job.startedAt ??= Date.now();
       this.store.update(job);
       let result;
+      let needsRouteReview = false;
       try {
         result = await this.host.run(agent, job.key, job.message.text, recovering, {
           turnId: job.turnId,
@@ -300,6 +302,7 @@ export class Bridge {
       } catch (error) {
         if (!(error instanceof ActionError)) throw error;
         job.failed = true;
+        needsRouteReview = error instanceof RouteReviewError;
         result = { text: error.publicMessage, turnId: error.turnId };
       }
       if (this.stopped || !this.store.current(job)) return;
@@ -333,7 +336,9 @@ export class Bridge {
       job.sentChunks = 0;
       job.answer = result.text;
       job.answeredAt = Date.now();
-      this.store.update(job);
+      if (needsRouteReview) {
+        if (!this.store.saveRouteFailure(job)) return;
+      } else this.store.update(job);
     }
     const confirmed = await reply(job.answer || '本轮已完成。');
     if (this.stopped) return;

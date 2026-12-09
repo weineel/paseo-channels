@@ -1,4 +1,4 @@
-import { ActionError } from './errors.ts';
+import { ActionError, RouteReviewError } from './errors.ts';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -50,7 +50,7 @@ async function listAll<T>(
 
 async function readProject(api: PaseoApi, id: string): Promise<PaseoProject> {
   const project = (await api.projects.list()).projects.find((row) => row.projectId === id);
-  if (!project) throw new ActionError('项目不可用，请在设置页重新选择。');
+  if (!project) throw new RouteReviewError('项目不可用，请在设置页重新选择。');
   return project;
 }
 
@@ -70,7 +70,7 @@ async function projectBranches(project: PaseoProject): Promise<string[]> {
 async function readWorkspace(api: PaseoApi, id: string): Promise<PaseoWorkspace> {
   const workspace = await api.workspaces.ref(id).refresh();
   if (!workspace || workspace.archivingAt || !workspace.workspaceDirectory) {
-    throw new ActionError('工作区不可用或已归档，请在设置页重新选择消息去向。');
+    throw new RouteReviewError('工作区不可用或已归档，请在设置页重新选择消息去向。');
   }
   return workspace;
 }
@@ -86,7 +86,7 @@ async function checkBinding(
     snapshot.archivedAt ||
     (expectedWorkspace && expectedWorkspace !== snapshot.workspaceId)
   ) {
-    throw new ActionError('已绑定的聊天不可用，请在设置页重新选择消息去向。');
+    throw new RouteReviewError('已绑定的聊天不可用，请在设置页重新选择消息去向。');
   }
   await readWorkspace(api, snapshot.workspaceId);
   return { workspaceId: snapshot.workspaceId, agentId };
@@ -209,6 +209,7 @@ async function readTurn(
     }
     cursor = searchHistory && page.hasOlder ? page.startCursor : null;
   } while (cursor);
+  if (snapshot?.archivedAt) throw new RouteReviewError('聊天已归档，请重新选择消息去向。', knownTurnId);
   if (knownTurnId) throw new ActionError('未找到已保存回合对应的原消息，请在 Paseo 核对。', knownTurnId);
   return { snapshot, seen: false, turnId: undefined, text: undefined };
 }
@@ -379,7 +380,7 @@ export class PaseoHost {
           recovered.workspaceId !== workspaceId ||
           recovered.labels['paseo-channel.binding'] !== key
         ) {
-          throw new ActionError('已绑定的聊天不可用，请重新选择消息去向。');
+          throw new RouteReviewError('已绑定的聊天不可用，请重新选择消息去向。');
         }
         await readWorkspace(api, workspaceId);
         return { workspaceId, agentId: key };
@@ -388,7 +389,7 @@ export class PaseoHost {
       let workspace = api.workspaces.ref(workspaceId);
       const existing = await workspace.refresh();
       if (existing?.archivingAt || (!existing && route.kind === 'workspace')) {
-        throw new ActionError('工作区不可用或已归档，请在设置页重新选择消息去向。');
+        throw new RouteReviewError('工作区不可用或已归档，请在设置页重新选择消息去向。');
       }
       let config: PaseoAgentConfig;
       if (existing?.workspaceDirectory) {
@@ -397,7 +398,7 @@ export class PaseoHost {
         const project = await readProject(api, route.projectId);
         config = await agentConfig(api, route.launch, project.projectRootPath);
         if (route.baseBranch && !(await projectBranches(project)).includes(route.baseBranch)) {
-          throw new ActionError('基准分支不存在，请在设置页重新选择。');
+          throw new RouteReviewError('基准分支不存在，请在设置页重新选择。');
         }
         this.#stop.signal.throwIfAborted();
         assertCurrent?.();
@@ -418,7 +419,7 @@ export class PaseoHost {
             : { kind: 'directory', projectId: project.projectId, path: project.projectRootPath },
         });
       } else {
-        throw new ActionError('工作区目录不可用，请重新选择。');
+        throw new RouteReviewError('工作区目录不可用，请重新选择。');
       }
       this.#stop.signal.throwIfAborted();
       assertCurrent?.();
@@ -462,7 +463,8 @@ export class PaseoHost {
           options.onTurnKnown?.(turnId);
           knownTurnId = turnId;
         }
-        if (snapshot?.archivedAt) throw new ActionError('聊天已归档，请重新选择消息去向。', knownTurnId);
+        if (snapshot?.archivedAt)
+          throw new RouteReviewError('聊天已归档，请重新选择消息去向。', knownTurnId);
         const activeId = snapshot?.activeTurn?.turnId;
         const running =
           snapshot?.status === 'running' || snapshot?.status === 'initializing' || Boolean(activeId);

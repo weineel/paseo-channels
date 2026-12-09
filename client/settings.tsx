@@ -37,6 +37,7 @@ import { RouteFields } from './routes.tsx';
 import { Rules } from './rules.tsx';
 
 const statuses = { disabled: '已停用', connecting: '连接中', online: '已连接', error: '连接异常' };
+const routeReviewNotice = '有消息去向不可用，请重新选择。';
 const feishuReceiptModes = [
   { value: 'reaction', label: '在原消息上回应表情' },
   { value: 'text', label: '发送文字提示' },
@@ -318,6 +319,12 @@ function ConnectionEditor({
       </SettingsSection>
       <SettingsSection title="默认消息去向">
         <SettingsCard>
+          {current?.needsRouteReview && (
+            <SettingsRow
+              label={routeReviewNotice}
+              hint="如果群或私聊单独配置了去向，请修改对应的规则。"
+            />
+          )}
           {catalog.error && (
             <SettingsAction
               label="无法加载 Paseo 资源"
@@ -424,6 +431,7 @@ function SettingsContent() {
             key={bot.id}
             label={bot.name}
             hint={`${channelLabels[bot.channel]} · ${statuses[bot.status]}`}
+            error={bot.needsRouteReview ? routeReviewNotice : undefined}
             actionLabel="编辑"
             onPress={() => open(bot)}
           />

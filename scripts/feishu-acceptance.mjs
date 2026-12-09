@@ -1,5 +1,5 @@
 /** Import locally staged bots into the selected acceptance daemon using its plugin RPC. */
-import { readFile, stat, mkdir } from 'node:fs/promises';
+import { readFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
@@ -7,11 +7,13 @@ import { createPaseoApi } from '@getpaseo/client';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHostClient } from '@getpaseo/client/node';
+import { resolveFeishuSlots } from './feishu-test-slots.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const home = resolve(root, '.local', 'acceptance-home');
+const staging = resolve(root, '.local');
+const home = join(staging, 'acceptance-home');
+const database = join(home, 'plugin-data', 'paseo-channel', 'channel.sqlite');
 const silent = { debug() {}, info() {}, warn() {}, error() {} };
-const slots = ['feishu-test-1', 'feishu-test-2'];
 const testMarkers = [
   'CHANNEL-DM-42',
   'CHANNEL-BOT-A',
@@ -21,8 +23,9 @@ const testMarkers = [
 ];
 const hash = (value) => createHash('sha256').update(value).digest('hex');
 const tag = (value) => (value ? hash(value).slice(0, 12) : null);
-async function reportDeliveries(api, list) {
-  const db = new DatabaseSync(join(home, 'plugin-data', 'paseo-channel', 'channel.sqlite'), {
+async function reportDeliveries(api, list, labels) {
+  const ids = [...labels.keys()];
+  const db = new DatabaseSync(database, {
     readOnly: true,
   });
   const host = createPaseoApi(api);
@@ -30,18 +33,18 @@ async function reportDeliveries(api, list) {
     const agents = new Map();
     for (const row of db
       .prepare('SELECT target FROM bindings WHERE bot IN (?,?) AND target IS NOT NULL')
-      .all(...slots)) {
+      .all(...ids)) {
       const { agentId } = JSON.parse(row.target);
       agents.set(tag(agentId), agentId);
     }
-    for (const bot of list.filter((bot) => slots.includes(bot.id) && bot.route?.kind === 'agent')) {
+    for (const bot of list.filter((bot) => labels.has(bot.id) && bot.route?.kind === 'agent')) {
       agents.set(tag(bot.route.agentId), bot.route.agentId);
     }
     const rows = db
       .prepare(
         'SELECT j.bot,j.receipt,d.summary FROM deliveries d JOIN jobs j ON d.seq=j.seq WHERE j.bot IN (?,?) ORDER BY d.seq',
       )
-      .all(...slots);
+      .all(...ids);
     if (!rows.length) console.log('两台测试机器人尚无已完成的业务回执。');
     for (const row of rows) {
       const item = JSON.parse(row.summary);
@@ -82,7 +85,7 @@ async function reportDeliveries(api, list) {
       }
       console.log(
         JSON.stringify({
-          slot: row.bot,
+          slot: labels.get(row.bot),
           kind: item.kind,
           outcome: item.outcome,
           failed: item.failed,
@@ -131,11 +134,8 @@ async function main() {
   try {
     await api.connect();
     let list = await call('connections.list', {});
-    if (process.argv[2] === 'report') {
-      await reportDeliveries(api, list);
-      return;
-    }
-    if (process.argv[2] === 'cold-probe-before') {
+    const command = process.argv[2] ?? 'status';
+    if (command === 'cold-probe-before') {
       const id = 'disabled-restart-probe';
       const spec = {
         id,
@@ -151,58 +151,7 @@ async function main() {
       });
       return;
     }
-    if (process.argv[2] === 'cold-probe-after') {
-      const saved = list.find((c) => c.id === 'disabled-restart-probe');
-      if (saved?.status !== 'disabled') throw new Error('停用状态未恢复');
-      const active = list.filter((c) => ['feishu-test-1', 'feishu-test-2'].includes(c.id));
-      if (active.length !== 2 || active.some((c) => c.status !== 'online'))
-        throw new Error('长连接尚未就绪');
-      await call('connections.remove', { id: saved.id, expectedRevision: saved.revision });
-      console.log('冷启动后两条长连接均已在线，停用连接仍停用');
-      return;
-    }
-    if (process.argv[2] === 'prepare') {
-      const host = createPaseoApi(api);
-      try {
-        const cwd = join(
-          tmpdir(),
-          'paseo-channel-' + createHash('sha256').update(serverId).digest('hex').slice(0, 16),
-        );
-        await mkdir(cwd, { recursive: true, mode: 0o700 });
-        const workspace = await host.workspaces.open(cwd);
-        const { models } = await host.providers.listModels('codex', { cwd });
-        const model = models?.find((m) => m.isDefault) ?? models?.find((m) => m.isSelectable !== false);
-        if (!model) throw new Error('无可用模型');
-        for (const c of list.filter(
-          (c) => ['feishu-test-1', 'feishu-test-2'].includes(c.id) && !c.route,
-        )) {
-          const agent = await workspace.agents.create({
-            config: { provider: 'codex/' + model.id },
-            title: c.name + ' · 私聊验收',
-            idempotencyKey: c.id + '-acceptance',
-          });
-          await call('connections.save', {
-            expectedRevision: c.revision,
-            connection: { ...c, route: { kind: 'agent', agentId: agent.id, share: false } },
-          });
-        }
-        console.log('验收专用工作区与已有聊天就绪');
-      } finally {
-        await host.dispose();
-      }
-      return;
-    }
-    if (process.argv[2] === 'pair') {
-      if (!process.stdout.isTTY) throw new Error('配对码仅在用户本机终端显示');
-      for (const c of list.filter(
-        (c) => ['feishu-test-1', 'feishu-test-2'].includes(c.id) && !c.owner,
-      )) {
-        const { code } = await call('connections.pair', { id: c.id });
-        console.log(c.name + '：私聊该机器人发送 ' + code + '（5 分钟内有效）');
-      }
-      return;
-    }
-    if (process.argv[2] === 'probe') {
+    if (command === 'probe') {
       const fake = {
         id: 'credential-probe',
         channel: 'feishu',
@@ -229,17 +178,75 @@ async function main() {
       console.log('脱敏检查通过');
       return;
     }
-    if (process.argv[2] === 'import') {
-      for (const [index, file] of ['feishu-test.json', 'feishu-test-2.json'].entries()) {
-        const path = join(root, '.local', file);
-        const info = await stat(path).catch(() => null);
-        if (!info) {
+    const db = new DatabaseSync(database, { readOnly: true });
+    let slots;
+    try {
+      slots = await resolveFeishuSlots(
+        staging,
+        db,
+        command === 'import' ? 'import' : ['prepare', 'pair'].includes(command) ? 'select' : 'read',
+      );
+    } finally {
+      db.close();
+    }
+    const labels = new Map(slots.map(({ id, slot }) => [id, slot]));
+    if (command === 'report') {
+      await reportDeliveries(api, list, labels);
+      return;
+    }
+    if (command === 'cold-probe-after') {
+      const saved = list.find((c) => c.id === 'disabled-restart-probe');
+      if (saved?.status !== 'disabled') throw new Error('停用状态未恢复');
+      const active = list.filter((c) => labels.has(c.id));
+      if (active.length !== 2 || active.some((c) => c.status !== 'online'))
+        throw new Error('长连接尚未就绪');
+      await call('connections.remove', { id: saved.id, expectedRevision: saved.revision });
+      console.log('冷启动后两条长连接均已在线，停用连接仍停用');
+      return;
+    }
+    if (command === 'prepare') {
+      const host = createPaseoApi(api);
+      try {
+        const cwd = join(
+          tmpdir(),
+          'paseo-channel-' + createHash('sha256').update(serverId).digest('hex').slice(0, 16),
+        );
+        await mkdir(cwd, { recursive: true, mode: 0o700 });
+        const workspace = await host.workspaces.open(cwd);
+        const { models } = await host.providers.listModels('codex', { cwd });
+        const model = models?.find((m) => m.isDefault) ?? models?.find((m) => m.isSelectable !== false);
+        if (!model) throw new Error('无可用模型');
+        for (const c of list.filter((c) => labels.has(c.id) && !c.route)) {
+          const agent = await workspace.agents.create({
+            config: { provider: 'codex/' + model.id },
+            title: c.name + ' · 私聊验收',
+            idempotencyKey: c.id + '-acceptance',
+          });
+          await call('connections.save', {
+            expectedRevision: c.revision,
+            connection: { ...c, route: { kind: 'agent', agentId: agent.id, share: false } },
+          });
+        }
+        console.log('验收专用工作区与已有聊天就绪');
+      } finally {
+        await host.dispose();
+      }
+      return;
+    }
+    if (command === 'pair') {
+      if (!process.stdout.isTTY) throw new Error('配对码仅在用户本机终端显示');
+      for (const c of list.filter((c) => labels.has(c.id) && !c.owner)) {
+        const { code } = await call('connections.pair', { id: c.id });
+        console.log(c.name + '：私聊该机器人发送 ' + code + '（5 分钟内有效）');
+      }
+      return;
+    }
+    if (command === 'import') {
+      for (const [index, { id, credentials }] of slots.entries()) {
+        if (!credentials) {
           console.log('机器人 ' + (index + 1) + ' 待本地录入');
           continue;
         }
-        if (!info.isFile() || (info.mode & 0o077) !== 0) throw new Error('测试文件权限不符');
-        const { appId, appSecret } = JSON.parse(await readFile(path, 'utf8'));
-        const id = 'feishu-test-' + (index + 1);
         const prior = list.find((c) => c.id === id);
         await call('connections.save', {
           connection: prior ?? {
@@ -251,20 +258,26 @@ async function main() {
             dmOverrides: [],
           },
           expectedRevision: prior?.revision ?? null,
-          credentials: { appId, appSecret },
+          credentials,
         });
       }
       list = await call('connections.list', {});
     }
-    for (const c of list)
+    for (const { slot, id } of slots) {
+      const c = list.find((connection) => connection.id === id);
+      if (!c) {
+        console.log(slot, '待配置');
+        continue;
+      }
       console.log(
-        c.id,
+        slot,
         c.status,
         c.owner ? '已配对' : '待配对',
         c.hasCredentials ? '凭据已保存' : '待配置',
         '已授权群数',
         c.groups.length,
       );
+    }
   } finally {
     await api.close();
   }

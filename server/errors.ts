@@ -8,3 +8,5 @@ export class ActionError extends Error {
     this.turnId = turnId;
   }
 }
+
+export class RouteReviewError extends ActionError {}

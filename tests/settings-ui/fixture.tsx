@@ -6,7 +6,8 @@ import { connection, type Catalog, type PublicConnection } from '../../shared/mo
 import { saveRpc, removeRpc } from '../../shared/rpc.ts';
 
 const rows = new Map<string, PublicConnection>();
-if (document.querySelector('#root')?.getAttribute('data-legacy-feishu') === 'true') {
+const fixture = document.getElementById('root')?.dataset.fixture;
+if (fixture === 'legacy-feishu' || fixture === 'route-review') {
   rows.set('legacy', {
     id: 'legacy',
     channel: 'feishu',
@@ -18,6 +19,10 @@ if (document.querySelector('#root')?.getAttribute('data-legacy-feishu') === 'tru
     owner: null,
     hasCredentials: false,
     status: 'disabled',
+    ...(fixture === 'route-review' && {
+      route: { kind: 'workspace', workspaceId: 'archived', launch: { kind: 'profile', profileId: 'qa' } },
+      needsRouteReview: true,
+    }),
   });
 }
 const catalog: Catalog = {

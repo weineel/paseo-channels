@@ -70,6 +70,7 @@ export function SettingsAction(props: ComponentProps<typeof ui.SettingsAction>) 
   return (
     <div>
       {props.label} {props.hint}{' '}
+      {props.error && <span role="alert">{props.error}</span>}
       <button disabled={props.disabled} onClick={props.onPress}>
         {props.actionLabel}
       </button>

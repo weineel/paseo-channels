@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { PaseoHost } from '../server/paseo.ts';
-import { ActionError } from '../server/errors.ts';
+import { ActionError, RouteReviewError } from '../server/errors.ts';
 import type { Route } from '../shared/model.ts';
 
 test('回复一个已完成的 IM 消息时只取该回合的最终答复', async () => {
@@ -120,7 +120,18 @@ test('归档绑定给出用户可见的重选去向提示，网络异常保持�
   const route = { kind: 'agent', agentId: 'a', share: false } as const;
   await assert.rejects(
     new PaseoHost({ api: archived as never }).resolve(route, '', 'k'),
-    (error: unknown) => error instanceof ActionError && error.publicMessage.includes('重新选择'),
+    (error: unknown) => error instanceof RouteReviewError && error.publicMessage.includes('重新选择'),
+  );
+  const missingWorkspace = {
+    agents: { ref: () => ({ refresh: async () => ({ agent: { workspaceId: 'gone' } }) }) },
+    workspaces: { ref: () => ({ refresh: async () => null }) },
+  };
+  await assert.rejects(
+    new PaseoHost({ api: missingWorkspace as never }).resolve(route, '', 'k', {
+      workspaceId: 'gone',
+      agentId: 'a',
+    }),
+    RouteReviewError,
   );
   const disconnected = {
     agents: {
@@ -135,6 +146,28 @@ test('归档绑定给出用户可见的重选去向提示，网络异常保持�
     new PaseoHost({ api: disconnected as never }).resolve(route, '', 'k'),
     (error: unknown) => error instanceof Error && !(error instanceof ActionError),
   );
+});
+
+test('归档 agent 的恢复时间线已清空时，提示所有者重选并停止重发，无论是否曾保存回合号', async () => {
+  let sends = 0;
+  const api = {
+    agents: {
+      ref: () => ({
+        send: async () => { sends++; },
+        timeline: {
+          refetch: async () => ({ entries: [], hasOlder: false, agent: { archivedAt: 'archived' } }),
+        },
+      }),
+    },
+  };
+  const host = new PaseoHost({ api: api as never });
+  for (const turnId of [undefined, 'saved']) {
+    await assert.rejects(
+      host.run('a', 'm', '请求', true, { turnId }),
+      (err: unknown) => err instanceof RouteReviewError && err.turnId === turnId,
+    );
+  }
+  assert.equal(sends, 0);
 });
 
 test('当前 IM 回合等待审批时给出 Paseo 提示，审批结束后继续原回合', async () => {
