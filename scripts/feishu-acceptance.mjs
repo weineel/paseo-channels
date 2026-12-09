@@ -12,6 +12,13 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const home = resolve(root, '.local', 'acceptance-home');
 const silent = { debug() {}, info() {}, warn() {}, error() {} };
 const slots = ['feishu-test-1', 'feishu-test-2'];
+const testMarkers = [
+  'CHANNEL-DM-42',
+  'CHANNEL-BOT-A',
+  'CHANNEL-BOT-B',
+  'CHANNEL-TOPIC-A',
+  'CHANNEL-TOPIC-B',
+];
 const hash = (value) => createHash('sha256').update(value).digest('hex');
 const tag = (value) => (value ? hash(value).slice(0, 12) : null);
 async function reportDeliveries(api, list) {
@@ -42,7 +49,8 @@ async function reportDeliveries(api, list) {
       const key = 'channel-' + hash(JSON.stringify([row.bot, row.receipt]));
       const agentId = agents.get(item.agent);
       let timeline = '未核对',
-        markers = [];
+        inputMarkers = null,
+        markers = null;
       if (agentId && item.turnId) {
         const page = await host.agents
           .ref(agentId)
@@ -59,13 +67,8 @@ async function reportDeliveries(api, list) {
             turn.findLast((entry) => entry.item.type === 'assistant_message')?.item.text ?? '';
           timeline = answer ? '已核对同一回合的输入和答复' : '已核对输入';
           // Print only pre-agreed test markers. Conversation contents stay in Paseo.
-          markers = [
-            'CHANNEL-DM-42',
-            'CHANNEL-BOT-A',
-            'CHANNEL-BOT-B',
-            'CHANNEL-TOPIC-A',
-            'CHANNEL-TOPIC-B',
-          ].filter((marker) => answer.includes(marker));
+          inputMarkers = testMarkers.filter((marker) => inputs[0].item.text?.includes(marker));
+          if (answer) markers = testMarkers.filter((marker) => answer.includes(marker));
         }
       }
       const receipts = {};
@@ -94,6 +97,7 @@ async function reportDeliveries(api, list) {
           startedAt: item.startedAt,
           answeredAt: item.answeredAt,
           timeline,
+          inputMarkers,
           markers,
           receipts,
         }),
