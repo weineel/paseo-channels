@@ -52,6 +52,7 @@ export const connection = z.object({
   receiptEmoji: z.enum(feishuReceiptEmojis.map((emoji) => emoji.value)).optional(),
   removeStartReceipt: z.boolean().optional(),
   completionReaction: z.boolean().optional(),
+  feishuPrivateAccess: z.literal('platform').optional(),
   route: route.optional(),
   groups: z.array(group),
   dmOverrides: z.array(z.object({ senderId: id, route })).default([]),

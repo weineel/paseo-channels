@@ -7,7 +7,7 @@ import {
 import type { PluginSurfaceProps } from '@getpaseo/plugin/client';
 import { ChannelSettings } from '../../client/settings.tsx';
 import { connection, type Catalog, type PublicConnection } from '../../shared/model.ts';
-import { discoveriesRpc, pairRpc, saveRpc, removeRpc } from '../../shared/rpc.ts';
+import { discoveriesRpc, pairRpc, recentSendersRpc, saveRpc, removeRpc } from '../../shared/rpc.ts';
 
 const rows = new Map<string, PublicConnection>();
 const root = document.getElementById('root')!;
@@ -88,6 +88,24 @@ if (fixture === 'group-names') {
     status: 'online',
   });
 }
+if (fixture === 'feishu-private-access' || fixture === 'feishu-slow-senders') {
+  rows.set('private-test', {
+    id: 'private-test',
+    channel: 'feishu',
+    name: '飞书私聊测试',
+    enabled: true,
+    route: { kind: 'agent', agentId: 'a', share: false },
+    groups: [],
+    dmOverrides: [{
+      senderId: 'ou_saved',
+      route: { kind: 'workspace', workspaceId: 'w', launch: { kind: 'profile', profileId: 'qa' } },
+    }],
+    revision: 'private-test',
+    owner: 'ou_owner',
+    hasCredentials: true,
+    status: 'online',
+  });
+}
 const catalog: Catalog = {
   agents: [{ id: 'a', name: '发布聊天', workspace: '研发', summary: 'Codex / O4' }],
   projects: [
@@ -135,6 +153,35 @@ async function invoke(method: string, input: unknown) {
     }
     case 'connections.list':
       return [...rows.values()];
+    case recentSendersRpc.name: {
+      const { id, includeNames } = recentSendersRpc.input.parse(input);
+      if (id !== 'private-test') throw new Error('Unexpected connection');
+      if (includeNames === false) {
+        return [
+          { senderId: 'ou_recent', seenAt: 2 },
+          { senderId: 'ou_unknown', seenAt: 1 },
+          ...(root.dataset.senderNames === 'resolve' ? [{ senderId: 'ou_refreshed', seenAt: 0 }] : []),
+        ];
+      }
+      if (fixture === 'feishu-slow-senders') {
+        const result = root.dataset.senderNames ?? await new Promise<string>((resolve) => {
+          const observer = new MutationObserver(() => {
+            observer.disconnect();
+            resolve(root.dataset.senderNames!);
+          });
+          observer.observe(root, { attributes: true, attributeFilter: ['data-sender-names'] });
+        });
+        if (result === 'fail') throw new Error('Names temporarily unavailable');
+        return [
+          { senderId: 'ou_name_only', name: '临时候选', seenAt: 3 },
+          { senderId: 'ou_recent', name: '小李', seenAt: 2 },
+        ];
+      }
+      return [
+        { senderId: 'ou_recent', name: '小李', seenAt: 2 },
+        { senderId: 'ou_unknown', seenAt: 1 },
+      ];
+    }
     case 'connections.save': {
       mutations.push('save');
       root.dataset.rpcMutations = mutations.join(',');
@@ -144,8 +191,9 @@ async function invoke(method: string, input: unknown) {
       if (command.expectedRevision !== (prior?.revision ?? null)) throw new Error('连接已更新');
       const saved: PublicConnection = {
         ...item,
+        ...(item.channel === 'feishu' && !prior && { feishuPrivateAccess: 'platform' as const }),
         revision: String(++revision),
-        owner: null,
+        owner: prior?.owner ?? null,
         hasCredentials: !!command.credentials || !!prior?.hasCredentials,
         status: item.enabled ? 'online' : 'disabled',
       };

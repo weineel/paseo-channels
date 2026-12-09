@@ -7,7 +7,7 @@ import { PLUGIN_NAME } from '../shared/identity.ts';
 
 async function openSettings(
   browser: Browser,
-  fixture: 'empty' | 'legacy-feishu' | 'route-review' | 'connection-error' | 'pair-once-fails' | 'large-catalog' | 'group-names' = 'empty',
+  fixture: 'empty' | 'legacy-feishu' | 'route-review' | 'connection-error' | 'pair-once-fails' | 'large-catalog' | 'group-names' | 'feishu-private-access' | 'feishu-slow-senders' = 'empty',
   locale = 'zh-CN',
   { hostDetails = false } = {},
 ) {
@@ -64,6 +64,143 @@ async function chooseFromPicker(page: Page, label: string, option: string, scope
   await list.getByRole('option', { name: option, exact: true }).click();
   await expect(list).toBeHidden();
 }
+
+test('Feishu direct message rules can choose or edit a recent sender and warn about existing chat history', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'feishu-private-access', 'en');
+    await page.getByRole('button', { name: 'Edit', exact: true }).click();
+    await page.getByRole('button', { name: 'Add direct message', exact: true }).click();
+    const edit = page.getByRole('region', { name: 'Edit direct message destination' });
+    const sender = edit.getByRole('textbox', { name: 'Sender ID' });
+    const label = 'Choose a recent sender';
+    const search = page.getByRole('searchbox', { name: 'Search options' });
+    const list = page.getByRole('listbox', { name: label });
+    await picker(edit, label).click();
+    await search.fill('小李');
+    await expect(list.getByRole('option')).toHaveText('小李');
+    await search.fill('ou_recent');
+    await list.getByRole('option', { name: '小李', exact: true }).click();
+    await expect(sender).toHaveValue('ou_recent');
+    await chooseFromPicker(page, label, 'ou_unknown', edit);
+    await expect(sender).toHaveValue('ou_unknown');
+
+    await chooseFromPicker(page, 'Paseo chat', '发布聊天', edit);
+    const caveat = edit.getByText('This sender’s requests use the existing chat history, even when sharing is off.');
+    await expect(edit.getByLabel('Allow multiple messaging conversations to share this agent')).not.toBeChecked();
+    await expect(caveat).toBeVisible();
+    await sender.fill('ou_owner');
+    await expect(caveat).toBeHidden();
+    await sender.fill('ou_manual');
+    await expect(caveat).toBeVisible();
+    await edit.getByRole('button', { name: 'Apply rule' }).click();
+    await expect(page.getByRole('region', { name: 'Direct message destinations' }).getByText('ou_manual')).toBeVisible();
+    assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('Feishu recent sender IDs are usable while names load and stay available if name lookup fails', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'feishu-slow-senders', 'en');
+    const root = page.locator('#root');
+    await page.getByRole('button', { name: 'Edit', exact: true }).click();
+    await page.getByRole('button', { name: 'Add direct message', exact: true }).click();
+    const edit = page.getByRole('region', { name: 'Edit direct message destination' });
+    const trigger = picker(edit, 'Choose a recent sender');
+    const sender = edit.getByRole('textbox', { name: 'Sender ID' });
+    await expect(trigger).toBeVisible({ timeout: 2000 });
+    await trigger.click();
+    await page.getByRole('searchbox', { name: 'Search options' }).fill('ou_recent');
+    await page.getByRole('option', { name: 'ou_recent', exact: true }).click();
+    await expect(sender).toHaveValue('ou_recent');
+    await root.evaluate((element) => { element.dataset.senderNames = 'fail'; });
+    await chooseFromPicker(page, 'Choose a recent sender', 'ou_unknown', edit);
+    await expect(sender).toHaveValue('ou_unknown');
+
+    await root.evaluate((element) => { element.dataset.senderNames = 'resolve'; });
+    await edit.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await trigger.click();
+    const list = page.getByRole('listbox', { name: 'Choose a recent sender' });
+    await expect(list.getByRole('option', { name: '小李' })).toBeVisible();
+    await expect(list.getByRole('option', { name: 'ou_unknown' })).toBeVisible();
+    await expect(list.getByRole('option', { name: 'ou_refreshed' })).toBeVisible();
+    await expect(list.getByRole('option', { name: '临时候选' })).toHaveCount(0);
+    await expect(sender).toHaveValue('ou_unknown');
+    assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('new Feishu connections show the existing chat history and exclusive binding effects of a default destination', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'empty', 'en');
+    await page.getByRole('button', { name: 'New connection', exact: true }).click();
+    const destination = page.getByRole('region', { name: 'Default destination', exact: true });
+    await destination.getByLabel('Message destination').selectOption('agent');
+    await chooseFromPicker(page, 'Paseo chat', '发布聊天', destination);
+    const history = destination.getByText(/can use this chat’s existing history/);
+    const exclusive = destination.getByText(/only the first conversation bound to this chat/);
+    await expect(history).toBeVisible();
+    await expect(exclusive).toBeVisible();
+    await destination.getByLabel('Allow multiple messaging conversations to share this agent').check();
+    await expect(history).toBeVisible();
+    await expect(exclusive).toHaveCount(0);
+    await page.getByLabel('Channel', { exact: true }).selectOption('discord');
+    await expect(history).toHaveCount(0);
+    assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('an existing paired Feishu connection enables platform direct message access only after confirming the current destinations and saving', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'feishu-private-access');
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const review = page.getByRole('region', { name: '飞书私聊使用范围' });
+    const root = page.locator('#root');
+    await button('编辑').click();
+    await expect(review.getByText(/默认消息去向.*发布聊天/)).toBeVisible();
+    await expect(review.getByText(/ou_saved.*研发工作区/)).toBeVisible();
+    await expect(review.getByText(/只有最先绑定到这个聊天的会话可以使用它/)).toBeVisible();
+
+    await button('保存连接').click();
+    await button('编辑').click();
+    await review.getByRole('button', { name: '确认使用飞书范围' }).click();
+    await expect(root).toHaveAttribute('data-rpc-mutations', 'save');
+    await expect(review.getByText(/保存连接后生效/)).toBeVisible();
+
+    await page.getByRole('region', { name: '默认消息去向' }).getByLabel('消息去向').selectOption('');
+    await expect(review.getByText(/默认消息去向.*暂不转发/)).toBeVisible();
+    await expect(review.getByRole('button', { name: '确认使用飞书范围' })).toBeEnabled();
+    await button('保存连接').click();
+    await button('编辑').click();
+    await expect(review.getByText(/默认消息去向.*暂不转发/)).toBeVisible();
+    await review.getByRole('button', { name: '确认使用飞书范围' }).click();
+    await button('保存连接').click();
+    await button('编辑').click();
+    await expect(page.getByRole('heading', { name: '飞书私聊测试' })).toBeVisible();
+    await expect(review).toHaveCount(0);
+    const destination = page.getByRole('region', { name: '默认消息去向' });
+    await destination.getByLabel('消息去向').selectOption('agent');
+    await chooseFromPicker(page, 'Paseo 聊天', '发布聊天', destination);
+    await expect(destination.getByText(/只有最先绑定到这个聊天的会话可以使用它/)).toBeVisible();
+    await page.getByLabel('连接名称', { exact: true }).fill('飞书私聊已启用');
+    await button('保存连接').click();
+    await button('编辑').click();
+    await expect(page.getByRole('heading', { name: '飞书私聊已启用' })).toBeVisible();
+    await expect(review).toHaveCount(0);
+    assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
 
 test('catalog pickers keep long lists in view and search by name and ID', async () => {
   const browser = await chromium.launch();

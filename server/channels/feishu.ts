@@ -1,6 +1,6 @@
 import { ReactionRejectedError } from '../errors.ts';
 import { loadSdk } from './sdk.ts';
-import type { Client, WSClient } from '@larksuiteoapi/node-sdk';
+import type { Client, HttpInstance, WSClient } from '@larksuiteoapi/node-sdk';
 import type { ChannelAdapter, Incoming, ProgressView } from '../../shared/channel.ts';
 import type { ConnectionError } from '../../shared/model.ts';
 import { credential, diagnosticCodes, replyBatch, replyKey, textChunks } from './common.ts';
@@ -12,6 +12,7 @@ interface FeishuEvent {
     chat_type: string;
     chat_id: string;
     message_id: string;
+    create_time?: string;
     content: string;
     thread_id?: string;
     mentions?: { key: string; name: string; id: { open_id?: string } }[];
@@ -59,7 +60,9 @@ export function feishuMessage({ sender, message }: FeishuEvent, ownId: string): 
   // The event contains placeholders, e.g. @_user_1. Match the complete placeholder.
   const replacements = new Map(mentions.map((m) => [m.key, m.id.open_id === ownId ? '' : '@' + m.name]));
   text = text.replace(/@_user_\d+/g, (key) => replacements.get(key) ?? key).trim();
-  if (!text) return null;
+  if (!text && message.chat_type === 'p2p') return null;
+  const createTime = message.create_time ?? '';
+  const sentAt = /^\d+$/.test(createTime) ? Number(createTime) : 0;
   return {
     id: message.message_id,
     senderId,
@@ -67,6 +70,7 @@ export function feishuMessage({ sender, message }: FeishuEvent, ownId: string): 
     kind: message.chat_type === 'p2p' ? 'dm' : 'group',
     mentioned,
     text,
+    ...(Number.isSafeInteger(sentAt) && sentAt > 0 ? { sentAt } : {}),
     threadId: message.thread_id,
   };
 }
@@ -145,14 +149,72 @@ function logFailure(stage: ConnectionError['stage'] | 'reaction', codes: Connect
   );
 }
 
+function chatNameUrl(chatId: string) {
+  return '/open-apis/im/v1/chats/' + encodeURIComponent(chatId);
+}
+
+function senderNameUrl(senderId: string) {
+  return '/open-apis/contact/v3/users/' + encodeURIComponent(senderId) + '?user_id_type=open_id';
+}
+
+const maxContactRequests = 8;
+const failedContactRetryMs = 30_000;
+const tokenRequestTimeoutMs = 5_000;
+type NameLookup = { name?: string; retryAt?: number; lookup: Promise<string | undefined> };
+
+async function requestName(client: Client, url: string, onSettled?: () => void): Promise<string | undefined> {
+  const timeout = 700;
+  const abort = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    // The SDK's request timeout starts after token acquisition. Bound both operations.
+    const deadline = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => {
+        resolve(undefined);
+        abort.abort();
+      }, timeout);
+    });
+    const request = async () =>
+      client.request<{ code?: number; data?: { name?: string; user?: { name?: string } } }>({
+        method: 'GET', url, timeout, signal: abort.signal,
+      });
+    const response = await Promise.race([request().finally(onSettled), deadline]);
+    if (!response || (response.code !== undefined && response.code !== 0)) return;
+    return response.data?.user?.name?.trim() || response.data?.name?.trim() || undefined;
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export const feishu: ChannelAdapter = {
   create(credentials, receive, status) {
     const appId = credential(credentials, 'appId');
     const appSecret = credential(credentials, 'appSecret');
-    const chatNames = new Map<string, { name?: string; lookup: Promise<string | undefined> }>();
+    const names = new Map<string, NameLookup>();
     let client: Client | undefined;
     let socket: WSClient | undefined;
     let stopped = false;
+    let contactRequests = 0;
+    async function lookupName(url: string, contact = false) {
+      if (!client || stopped) return;
+      const cached = names.get(url);
+      if (cached && (cached.retryAt === undefined || cached.retryAt > Date.now())) return cached.lookup;
+      if (contact && contactRequests >= maxContactRequests) return;
+      if (contact) contactRequests++;
+      const entry: NameLookup = {
+        lookup: requestName(client, url, contact ? () => { contactRequests--; } : undefined),
+      };
+      if (names.size >= 256) names.delete(names.keys().next().value!);
+      names.set(url, entry);
+      entry.name = await entry.lookup;
+      if (!entry.name && names.get(url) === entry) {
+        if (contact) entry.retryAt = Date.now() + failedContactRetryMs;
+        else names.delete(url);
+      }
+      return entry.name;
+    }
     function reportFailure(stage: 'sdk' | 'identity' | 'socket', error: unknown) {
       const codes = diagnosticCodes(error);
       // The SDK's terminal endpoint-discovery error wraps the numeric code in its message.
@@ -195,7 +257,26 @@ export const feishu: ChannelAdapter = {
           if (stopped) return;
           stage = 'identity';
           const config = { appId, appSecret, loggerLevel: sdk.LoggerLevel.fatal, logger };
-          const api = new sdk.Client(config);
+          // The SDK's default response interceptor unwraps the Axios response.
+          const http = sdk.defaultHttpInstance as HttpInstance;
+          const api = new sdk.Client({
+            ...config,
+            httpInstance: {
+              ...http,
+              post(url, data, options) {
+                if (!url.endsWith('/open-apis/auth/v3/tenant_access_token/internal')) {
+                  return http.post(url, data, options);
+                }
+                // The SDK gets a token before forwarding the contact request's abort signal.
+                const tokenOptions = {
+                  ...options,
+                  timeout: tokenRequestTimeoutMs,
+                  signal: AbortSignal.timeout(tokenRequestTimeoutMs),
+                };
+                return http.post(url, data, tokenOptions);
+              },
+            },
+          });
           client = api;
           const bot = await api.request<{ code: number; bot?: { open_id?: string } }>({
             method: 'GET',
@@ -215,7 +296,8 @@ export const feishu: ChannelAdapter = {
               const incoming = feishuMessage(event, ownId);
               if (!incoming) return;
               // Calling receive before any await preserves admission order across chats and connections.
-              incoming.chatName = chatNames.get(incoming.chatId)?.name;
+              const url = incoming.kind === 'group' ? chatNameUrl(incoming.chatId) : senderNameUrl(incoming.senderId);
+              incoming.chatName = names.get(url)?.name;
               await receive(incoming);
             },
           });
@@ -247,30 +329,13 @@ export const feishu: ChannelAdapter = {
         stopped = true;
         socket?.close({ force: true });
       },
-      async chatName(message) {
-        if (!client || stopped) return;
-        const cached = chatNames.get(message.chatId);
-        if (cached) return cached.lookup;
-        const url =
-          message.kind === 'group'
-            ? '/open-apis/im/v1/chats/' + encodeURIComponent(message.chatId)
-            : '/open-apis/contact/v3/users/' +
-              encodeURIComponent(message.senderId) +
-              '?user_id_type=open_id';
-        const lookup = client
-          .request<{ data?: { name?: string; user?: { name?: string } } }>({
-            method: 'GET',
-            url,
-            timeout: 700,
-          })
-          .then((response) => response.data?.name || response.data?.user?.name)
-          .catch(() => undefined);
-        const entry: { name?: string; lookup: Promise<string | undefined> } = { lookup };
-        if (chatNames.size >= 256) chatNames.delete(chatNames.keys().next().value!);
-        chatNames.set(message.chatId, entry);
-        entry.name = await lookup;
-        if (!entry.name && chatNames.get(message.chatId) === entry) chatNames.delete(message.chatId);
-        return entry.name;
+      chatName(message) {
+        return message.kind === 'group'
+          ? lookupName(chatNameUrl(message.chatId))
+          : lookupName(senderNameUrl(message.senderId), true);
+      },
+      senderName(senderId) {
+        return lookupName(senderNameUrl(senderId), true);
       },
       async acknowledge(message, emoji, assertCurrent) {
         if (!client || stopped) throw new Error('飞书连接已停止');

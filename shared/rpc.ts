@@ -47,3 +47,8 @@ export const discoveriesRpc = defineRpc({
   input: byId.extend({ includeConfigured: z.boolean().optional() }),
   output: z.array(z.object({ chatId: z.string(), name: z.string(), senderId: z.string().optional() })),
 });
+export const recentSendersRpc = defineRpc({
+  name: 'connections.recent-senders',
+  input: byId.extend({ includeNames: z.boolean().optional() }),
+  output: z.array(z.object({ senderId: z.string(), name: z.string().optional(), seenAt: z.number() })),
+});

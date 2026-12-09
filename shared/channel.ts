@@ -9,6 +9,8 @@ export interface Incoming {
   kind: 'dm' | 'group';
   mentioned: boolean;
   text: string;
+  /** Message creation time in Unix milliseconds, when provided by the platform. */
+  sentAt?: number;
   threadId?: string;
   chatName?: string;
   /** Opaque reply routing data (may contain secrets). Never include in settings or logs. */
@@ -56,6 +58,8 @@ export interface Transport {
   chatName?(
     chat: { kind: 'group'; chatId: string } | { kind: 'dm'; chatId: string; senderId: string },
   ): Promise<string | undefined>;
+  /** Optional display name lookup for a sender, regardless of conversation kind. */
+  senderName?(senderId: string): Promise<string | undefined>;
   acknowledge?(
     message: Incoming,
     emoji: string,

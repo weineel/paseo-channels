@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { PluginServerContext } from '@getpaseo/plugin/server';
 import type { ChannelAdapter, Incoming } from '../../shared/channel.ts';
-import { discoveriesRpc, pairRpc, saveRpc } from '../../shared/rpc.ts';
+import { discoveriesRpc, pairRpc, recentSendersRpc, saveRpc } from '../../shared/rpc.ts';
 
 test('刷新最近的飞书群会解析尚未启用的群，权限不足时保留群 ID', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'channel-discoveries-'));
@@ -26,6 +26,7 @@ test('刷新最近的飞书群会解析尚未启用的群，权限不足时保�
   const secret = 'fixture-secret';
   const names = new Map([['oc_known', '研发团队'], ['oc_configured', '手动配置的群']]);
   const lookups: string[] = [];
+  const senderLookups: string[] = [];
   const replies: string[] = [];
   let emit: (message: Incoming) => Promise<void> = async () => { throw new Error('transport missing'); };
   t.mock.property(adapters, 'feishu', {
@@ -41,6 +42,11 @@ test('刷新最近的飞书群会解析尚未启用的群，权限不足时保�
           lookups.push(message.chatId);
           if (!names.has(message.chatId)) throw new Error(`permission denied: ${secret}`);
           return names.get(message.chatId);
+        },
+        async senderName(senderId: string) {
+          senderLookups.push(senderId);
+          if (senderId === 'alice') return ' Alice Chen ';
+          if (senderId === 'bob') throw new Error(`permission denied: ${secret}`);
         },
       };
     },
@@ -114,6 +120,25 @@ test('刷新最近的飞书群会解析尚未启用的群，权限不足时保�
     chatId: 'oc_no_scope', name: 'oc_no_scope',
   });
   assert.equal(lookups.filter((id) => id === 'oc_known').length, 1);
+  const senderIds = recentSendersRpc.output.parse(
+    await invoke(recentSendersRpc.name, { id: bot, includeNames: false }),
+  );
+  assert.deepEqual(senderIds.map(({ senderId }) => senderId).sort(), ['alice', 'bob', 'carol']);
+  assert.ok(senderIds.every(({ name }) => name === undefined));
+  assert.deepEqual(senderLookups, []);
+  const senders = recentSendersRpc.output.parse(await invoke(recentSendersRpc.name, { id: bot }));
+  const senderNames = senders
+    .map(({ senderId, name }) => ({ senderId, name }))
+    .sort((a, b) => a.senderId.localeCompare(b.senderId));
+  assert.deepEqual(senderNames, [
+    { senderId: 'alice', name: 'Alice Chen' },
+    { senderId: 'bob', name: undefined },
+    { senderId: 'carol', name: undefined },
+  ]);
+  assert.ok(senders.every(({ seenAt }) => Number.isInteger(seenAt)));
+  assert.deepEqual(senderLookups.sort(), ['alice', 'bob', 'carol']);
+  assert.deepEqual(await invoke(recentSendersRpc.name, { id: 'another-bot' }), []);
+  assert.doesNotMatch(JSON.stringify(senders), /fixture-secret|fixture message|owner/);
   assert.equal(resolve.mock.callCount(), 0);
   assert.equal(run.mock.callCount(), 0);
   assert.deepEqual(replies, ['pair']);

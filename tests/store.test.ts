@@ -109,7 +109,7 @@ test('群黑名单仅排除名单中的调用者，旧规则仍按白名单处�
   assert.equal(store.accept(bot.id, msg), 'queued');
   assert.equal(store.accept(bot.id, { ...msg, id: 'unnamed-mention', mentioned: false }), undefined);
   assert.equal(store.accept(bot.id, { ...msg, id: 'other-chat', chatId: 'other-chat' }), undefined);
-  assert.equal(store.accept(bot.id, { ...dm, senderId: 'member' }), undefined);
+  assert.equal(store.accept(bot.id, { ...dm, senderId: 'member' }), 'queued');
 
   store.save({ ...saved, groups: [{ ...blocklist, members: ['member', 'owner'] }] });
   const queued = store.pending().find((job) => job.message.id === msg.id)!;

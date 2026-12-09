@@ -226,6 +226,15 @@ function ConnectionSection({
   );
 }
 
+function destinationName(route: Route | undefined, catalog: Catalog | undefined, t: SettingsTranslator) {
+  if (!route) return t('noForwarding');
+  if (route.kind === 'agent')
+    return catalog?.agents.find(({ id }) => id === route.agentId)?.name || route.agentId || t('choose');
+  if (route.kind === 'workspace')
+    return catalog?.workspaces.find(({ id }) => id === route.workspaceId)?.name || route.workspaceId || t('choose');
+  return catalog?.projects.find(({ id }) => id === route.projectId)?.name || route.projectId || t('choose');
+}
+
 function ConnectionEditor({
   initial,
   current,
@@ -247,6 +256,7 @@ function ConnectionEditor({
 }) {
   const { t, locale } = useSettingsTranslation();
   const [draft, setDraft] = useState<Connection>(initial);
+  const [confirmedPrivateDraft, setConfirmedPrivateDraft] = useState<Connection>();
   const [credentials, setCredentials] = useState<Credentials>({});
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
@@ -261,6 +271,10 @@ function ConnectionEditor({
   const getOptions = useRpc(optionsRpc),
     getBranches = useRpc(branchesRpc);
   const catalog = useResource(useCallback(() => getCatalog({}), [getCatalog]));
+  const needsPrivateAccessReview = current?.channel === 'feishu' && !!current.owner && !current.feishuPrivateAccess;
+  const privateAccessConfirmed = needsPrivateAccessReview && confirmedPrivateDraft === draft;
+  const platformPrivateAccess = draft.channel === 'feishu' && (!current || current.feishuPrivateAccess === 'platform');
+  const defaultChat = draft.route?.kind === 'agent' && draft.route.agentId ? draft.route : undefined;
   const canPair = draft.enabled && (current
     ? current.enabled && current.hasCredentials
     : Boolean(draft.name.trim()) && channelFields[draft.channel].every(({ key }) => credentials[key]?.trim()));
@@ -276,6 +290,7 @@ function ConnectionEditor({
 
   async function saveDraft() {
     const connection = normalizeConnection(draft);
+    if (privateAccessConfirmed) connection.feishuPrivateAccess = 'platform';
     const replacement = readCredentials(
       connection.channel,
       credentials,
@@ -400,7 +415,10 @@ function ConnectionEditor({
           <CredentialFields
             channel={draft.channel}
             configured={Boolean(current?.hasCredentials)}
-            onChange={(key, value) => setCredentials((previous) => ({ ...previous, [key]: value }))}
+            onChange={(key, value) => {
+              setConfirmedPrivateDraft(undefined);
+              setCredentials((previous) => ({ ...previous, [key]: value }));
+            }}
             surface={surface}
           />
           <Pairing
@@ -438,6 +456,12 @@ function ConnectionEditor({
             catalog={catalog.data}
             onChange={(route) => setDraft({ ...draft, route })}
           />
+          {platformPrivateAccess && defaultChat && (
+            <SettingsRow
+              label={t('defaultDirectChatHistoryWarning')}
+              hint={defaultChat.share ? undefined : t('defaultDirectChatExclusiveHint')}
+            />
+          )}
         </SettingsCard>
       </SettingsSection>
       <Rules
@@ -446,8 +470,28 @@ function ConnectionEditor({
         catalog={catalog.data}
         update={setDraft}
         saved={Boolean(current)}
+        owner={current?.owner}
         onEditing={setEditingRule}
       />
+      {needsPrivateAccessReview && !editingRule && (
+        <SettingsSection title={t('feishuPrivateAccess')}>
+          <SettingsCard>
+            <SettingsRow label={t('defaultDestination')} hint={destinationName(draft.route, catalog.data, t)} />
+            {defaultChat && !defaultChat.share && <SettingsRow label={t('defaultDirectChatExclusiveHint')} />}
+            {draft.dmOverrides.map(({ senderId, route }, index) => (
+              <SettingsRow key={index} label={senderId} hint={destinationName(route, catalog.data, t)} />
+            ))}
+            {!draft.dmOverrides.length && <SettingsRow label={t('noPersonalDestinations')} />}
+            <SettingsAction
+              label={t(privateAccessConfirmed ? 'privateAccessConfirmed' : 'reviewPrivateAccess')}
+              hint={t(privateAccessConfirmed ? 'privateAccessPendingSave' : 'reviewPrivateAccessHint')}
+              actionLabel={privateAccessConfirmed ? t('undoPrivateAccessConfirmation') : t('confirmPrivateAccess')}
+              disabled={busy || confirmDelete}
+              onPress={() => setConfirmedPrivateDraft(privateAccessConfirmed ? undefined : draft)}
+            />
+          </SettingsCard>
+        </SettingsSection>
+      )}
     </>
   );
 

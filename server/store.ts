@@ -15,6 +15,8 @@ export interface BoundAgent {
 type Binding = { key: string; previous?: BoundAgent };
 const jobColumns = `seq INTEGER PRIMARY KEY AUTOINCREMENT,
   bot TEXT REFERENCES bots ON DELETE CASCADE, receipt TEXT, data TEXT, UNIQUE(bot,receipt)`;
+const recentSenderLimit = 100;
+const recentSenderAge = 30 * 24 * 60 * 60 * 1000;
 export interface Job {
   seq: number;
   bot: string;
@@ -79,7 +81,8 @@ function scopeRoute(config: Connection, kind: string, who: string) {
 function destination(config: Connection, owner: string | null, msg: Incoming) {
   const group = config.groups.find((g) => g.chatId === msg.chatId);
   if (!owner || !config.enabled) return;
-  if (msg.kind === 'dm' && msg.senderId !== owner) return;
+  const platformPrivateAccess = config.channel === 'feishu' && config.feishuPrivateAccess === 'platform';
+  if (msg.kind === 'dm' && msg.senderId !== owner && !platformPrivateAccess) return;
   if (msg.kind === 'group') {
     if (!msg.mentioned || !group) return;
     const listed = group.members.includes(msg.senderId);
@@ -117,6 +120,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS bots (id TEXT PRIMARY KEY,revision TEXT NOT NULL,spec TEXT NOT NULL,owner TEXT,credentials TEXT, pair_hash TEXT,expires INTEGER);
       CREATE TABLE IF NOT EXISTS identities (bot TEXT PRIMARY KEY REFERENCES bots ON DELETE CASCADE,channel TEXT NOT NULL,remote TEXT NOT NULL,UNIQUE(channel,remote));
       CREATE TABLE IF NOT EXISTS discoveries (bot TEXT REFERENCES bots ON DELETE CASCADE,chat TEXT,sender TEXT,name TEXT,seen INTEGER,PRIMARY KEY(bot,chat,sender));
+      CREATE TABLE IF NOT EXISTS recent_senders (bot TEXT NOT NULL REFERENCES bots ON DELETE CASCADE,sender TEXT NOT NULL,seen INTEGER NOT NULL,PRIMARY KEY(bot,sender));
       CREATE TABLE IF NOT EXISTS bindings (bot TEXT REFERENCES bots ON DELETE CASCADE,scope TEXT,destination TEXT,key TEXT UNIQUE,target TEXT,shared INTEGER,PRIMARY KEY(bot,scope));
       CREATE TABLE IF NOT EXISTS route_issues (binding_key TEXT PRIMARY KEY REFERENCES bindings(key) ON DELETE CASCADE);
       CREATE TABLE IF NOT EXISTS rebuild_notices (binding_key TEXT PRIMARY KEY REFERENCES bindings(key) ON DELETE CASCADE);
@@ -127,6 +131,7 @@ export class Store {
         turn_id TEXT NOT NULL, PRIMARY KEY(seq,turn_id));
     `);
     this.migrateJobSequences();
+    this.db.prepare('DELETE FROM recent_senders WHERE seen<?').run(Date.now() - recentSenderAge);
   }
   private migrateJobSequences() {
     // Dropping the legacy parent table with FK enforcement on would erase its deliveries.
@@ -248,8 +253,16 @@ export class Store {
       const old = this.row(config.id);
       if (expectedRevision !== undefined && (old?.revision ?? null) !== expectedRevision)
         throw new Error('连接已更新，请刷新后再修改。');
-      if (old && JSON.parse(old.spec).channel !== config.channel)
+      const previous = old ? connection.parse(JSON.parse(old.spec)) : undefined;
+      if (previous && previous.channel !== config.channel)
         throw new Error('已有连接的渠道不能更改。');
+      if (config.channel !== 'feishu') {
+        delete config.feishuPrivateAccess;
+      } else if (!old || previous?.feishuPrivateAccess === 'platform') {
+        config.feishuPrivateAccess = 'platform';
+      } else if (config.feishuPrivateAccess === 'platform' && !old.owner) {
+        throw new Error('请先完成所有者配对，再启用飞书应用使用范围。');
+      }
       const existing = this.credentials(config.id);
       const updated = credentials ?? existing;
       if (
@@ -285,7 +298,7 @@ export class Store {
         )
         .run(config.id, JSON.stringify(config), updated ? JSON.stringify(updated) : null, randomUUID());
       if (verifiedIdentity) this.identify(config.id, config.channel, verifiedIdentity.remote);
-      if (old) this.releaseChangedBindings(config, connection.parse(JSON.parse(old.spec)));
+      if (previous) this.releaseChangedBindings(config, previous);
     });
   }
   private releaseChangedBindings(config: Connection, previous: Connection) {
@@ -348,6 +361,33 @@ export class Store {
       )
       .all(bot) as unknown as { chatId: string; name: string; senderId: string }[];
   }
+  recentSenders(bot: string): { senderId: string; seenAt: number }[] {
+    const row = this.row(bot);
+    if (!row?.owner || connection.parse(JSON.parse(row.spec)).channel !== 'feishu') return [];
+    const cutoff = Date.now() - recentSenderAge;
+    this.db.prepare('DELETE FROM recent_senders WHERE bot=? AND seen<?').run(bot, cutoff);
+    const observations = this.db.prepare(`
+      WITH observations AS (
+        SELECT sender,seen FROM recent_senders WHERE bot=? AND seen>=?
+        UNION ALL
+        SELECT sender,seen FROM discoveries WHERE bot=? AND seen>=?
+      )
+      SELECT sender AS senderId,MAX(seen) AS seenAt FROM observations
+      GROUP BY sender ORDER BY seenAt DESC,sender LIMIT ?
+    `).all(bot, cutoff, bot, cutoff, recentSenderLimit);
+    return observations.map(({ senderId, seenAt }) => ({ senderId: String(senderId), seenAt: Number(seenAt) }));
+  }
+  private recordRecentSender(bot: string, sender: string, seen: number, cutoff: number) {
+    this.db.prepare(`
+      INSERT INTO recent_senders(bot,sender,seen) VALUES(?,?,?)
+      ON CONFLICT(bot,sender) DO UPDATE SET seen=MAX(recent_senders.seen,excluded.seen)
+    `).run(bot, sender, seen);
+    this.db.prepare(`
+      DELETE FROM recent_senders WHERE bot=? AND (seen<? OR sender IN (
+        SELECT sender FROM recent_senders WHERE bot=? ORDER BY seen DESC,sender LIMIT -1 OFFSET ?
+      ))
+    `).run(bot, cutoff, bot, recentSenderLimit);
+  }
   configuredGroupIds(bot: string) {
     const row = this.row(bot);
     return row ? connection.parse(JSON.parse(row.spec)).groups.map(({ chatId }) => chatId) : [];
@@ -371,13 +411,25 @@ export class Store {
           .run(message.senderId, bot, digest(message.text.trim().toUpperCase()), Date.now());
         return result.changes ? 'paired' : undefined;
       }
-      if (message.kind === 'group' && message.mentioned && row.owner) {
+      if (!row.owner) return;
+      const receivedAt = Date.now();
+      const feishu = config.channel === 'feishu';
+      const sentAt = message.sentAt;
+      const seen = feishu && sentAt !== undefined && Number.isSafeInteger(sentAt) && sentAt > 0
+        ? Math.min(sentAt, receivedAt)
+        : receivedAt;
+      const groupMention = message.kind === 'group' && message.mentioned;
+      if (feishu && (message.kind === 'dm' || groupMention)) {
+        this.recordRecentSender(bot, message.senderId, seen, receivedAt - recentSenderAge);
+        if (groupMention && !message.text.trim()) return;
+      }
+      if (groupMention) {
         this.db
           .prepare(`INSERT INTO discoveries(bot,chat,sender,name,seen) VALUES(?,?,?,?,?)
             ON CONFLICT(bot,chat,sender) DO UPDATE SET
               name=CASE WHEN excluded.name=excluded.chat THEN discoveries.name ELSE excluded.name END,
-              seen=excluded.seen`)
-          .run(bot, message.chatId, message.senderId, message.chatName?.trim() || message.chatId, Date.now());
+              seen=CASE WHEN ? THEN MAX(discoveries.seen,excluded.seen) ELSE excluded.seen END`)
+          .run(bot, message.chatId, message.senderId, message.chatName?.trim() || message.chatId, seen, +feishu);
         this.db
           .prepare(
             'DELETE FROM discoveries WHERE bot=? AND rowid NOT IN (SELECT rowid FROM discoveries WHERE bot=? ORDER BY seen DESC,rowid DESC LIMIT 100)',

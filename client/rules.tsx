@@ -11,7 +11,7 @@ import {
   SettingsSwitch,
 } from '@getpaseo/plugin/client/ui';
 import type { Catalog, Connection, Route } from '../shared/model.ts';
-import { discoveriesRpc } from '../shared/rpc.ts';
+import { discoveriesRpc, recentSendersRpc } from '../shared/rpc.ts';
 import { newRoute } from './form.ts';
 import { useSettingsTranslation } from './i18n.ts';
 import { useResource } from './resources.ts';
@@ -25,11 +25,57 @@ function splitIds(text: string) {
   return [...new Set(text.split(/[\s,，]+/).filter(Boolean))];
 }
 
+function RecentSenderPicker({
+  connectionId,
+  surface,
+  senderId,
+  onSelect,
+}: {
+  connectionId: string;
+  surface: PluginSurfaceProps;
+  senderId: string;
+  onSelect(senderId: string): void;
+}) {
+  const { t } = useSettingsTranslation();
+  const getRecentSenders = useRpc(recentSendersRpc);
+  const loadIds = useCallback(() => getRecentSenders({ id: connectionId, includeNames: false }), [getRecentSenders, connectionId]);
+  const loadNames = useCallback(() => getRecentSenders({ id: connectionId }), [getRecentSenders, connectionId]);
+  const senders = useResource(loadIds);
+  const names = useResource(senders.data?.length ? loadNames : null);
+  const namesById = new Map(names.data?.map(({ senderId: id, name }) => [id, name]));
+  const choices = senders.data?.map(({ senderId: id }) => ({ id, name: namesById.get(id) ?? id }));
+  if (!choices && !senders.error) return <SettingsRow label={t('recentDirectSenders')} hint={t('loading')} />;
+
+  return (
+    <>
+      <SettingsAction
+        label={t('recentDirectSenders')}
+        hint={senders.error ? t('resourceFailed') : !choices?.length ? t('noRecentSenders') : undefined}
+        actionLabel={t('refresh')}
+        onPress={() => {
+          senders.refresh();
+          names.refresh();
+        }}
+      />
+      {!!choices?.length && (
+        <Picker
+          label={t('chooseRecentSender')}
+          surface={surface}
+          choices={choices}
+          value={choices.some(({ id }) => id === senderId) ? senderId : ''}
+          onChange={(id) => { if (id) onSelect(id); }}
+        />
+      )}
+    </>
+  );
+}
+
 export function Rules({
   connection,
   catalog,
   surface,
   saved,
+  owner,
   update,
   onEditing,
 }: {
@@ -37,6 +83,7 @@ export function Rules({
   catalog?: Catalog;
   surface: PluginSurfaceProps;
   saved: boolean;
+  owner?: string | null;
   update(value: Connection): void;
   onEditing(editing: boolean): void;
 }) {
@@ -129,7 +176,7 @@ export function Rules({
               />
             ))}
             <SettingsAction
-              label={t('directMessageDestinationsHint')}
+              label={t(connection.channel === 'feishu' ? 'feishuDirectMessageDestinationsHint' : 'directMessageDestinationsHint')}
               actionLabel={t('addDirectMessage')}
               onPress={() =>
                 open({
@@ -145,6 +192,10 @@ export function Rules({
     );
   const selectedRoute =
     rule.tag === 'group' ? (rule.group.route ?? connection.route) : rule.direct.route;
+  const directSender = rule.tag === 'dm' ? rule.direct.senderId.trim() : '';
+  const showHistoryWarning = connection.channel === 'feishu' && Boolean(
+    directSender && directSender !== owner && selectedRoute?.kind === 'agent' && selectedRoute.agentId,
+  );
   const editingExisting =
     rule.index < (rule.tag === 'group' ? connection.groups : connection.dmOverrides).length;
   const recent = (observations.data ?? []).filter((event) => event.senderId !== undefined);
@@ -251,7 +302,19 @@ export function Rules({
           </>
         ) : (
           <>
+            {saved && owner && connection.channel === 'feishu' && (
+              <RecentSenderPicker
+                connectionId={connection.id}
+                surface={surface}
+                senderId={directSender}
+                onSelect={(senderId) => {
+                  setRule({ ...rule, direct: { ...rule.direct, senderId } });
+                  setInputVersion((value) => value + 1);
+                }}
+              />
+            )}
             <SettingsInput
+              key={`sender-${inputVersion}`}
               label={t('senderId')}
               initialValue={rule.direct.senderId}
               onChangeText={(senderId) => setRule({ ...rule, direct: { ...rule.direct, senderId } })}
@@ -265,6 +328,7 @@ export function Rules({
                 if (route) setRule({ ...rule, direct: { ...rule.direct, route } });
               }}
             />
+            {showHistoryWarning && <SettingsRow label={t('directChatHistoryWarning')} />}
           </>
         )}
         {error && <SettingsRow label={t(error)} />}

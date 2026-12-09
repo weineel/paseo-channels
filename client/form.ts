@@ -58,6 +58,7 @@ export function normalizeConnection(value: Connection): Connection {
           receiptEmoji: value.receiptEmoji,
           removeStartReceipt: value.removeStartReceipt,
           completionReaction: value.completionReaction,
+          feishuPrivateAccess: value.feishuPrivateAccess,
         }
       : {}),
     route: value.route,

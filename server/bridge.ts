@@ -37,7 +37,7 @@ interface Live {
   connectionError?: ConnectionError;
   retry?: ReturnType<typeof setTimeout>;
 }
-const groupNameBatchSize = 8;
+const nameLookupBatchSize = 8;
 
 export class Bridge {
   private live = new Map<string, Live>();
@@ -72,8 +72,8 @@ export class Bridge {
     const lookup = entry?.transport.chatName?.bind(entry.transport);
     if (entry?.status === 'online' && lookup) {
       const missing = [...groups].filter((chatId) => !names.has(chatId));
-      for (let offset = 0; offset < missing.length; offset += groupNameBatchSize) {
-        const batch = missing.slice(offset, offset + groupNameBatchSize);
+      for (let offset = 0; offset < missing.length; offset += nameLookupBatchSize) {
+        const batch = missing.slice(offset, offset + nameLookupBatchSize);
         const results = await Promise.all(
           batch.map(async (chatId) => {
             const name = await lookup({ kind: 'group', chatId }).catch(() => undefined);
@@ -92,6 +92,26 @@ export class Bridge {
       ...observations.map((row) => ({ ...row, name: names.get(row.chatId) ?? row.chatId })),
       ...configured.map((chatId) => ({ chatId, name: names.get(chatId) ?? chatId })),
     ];
+  }
+  async recentSenders(id: string, includeNames = true) {
+    if (this.stopped) return [];
+    const observations = this.store.recentSenders(id);
+    if (!includeNames) return observations;
+    const entry = this.live.get(id);
+    const lookup = entry?.transport.senderName?.bind(entry.transport);
+    if (entry?.status !== 'online' || !lookup) return observations;
+    const senders: Array<(typeof observations)[number] & { name?: string }> = [];
+    for (let offset = 0; offset < observations.length; offset += nameLookupBatchSize) {
+      const batch = observations.slice(offset, offset + nameLookupBatchSize);
+      const results = await Promise.all(batch.map(async (row) => {
+        const name = (await lookup(row.senderId).catch(() => undefined))?.trim();
+        return name && name !== row.senderId ? { ...row, name } : row;
+      }));
+      if (this.stopped) return [];
+      if (this.live.get(id) !== entry) return this.store.recentSenders(id);
+      senders.push(...results);
+    }
+    return senders;
   }
   private liveConnection(c: PublicConnection): PublicConnection {
     const entry = this.live.get(c.id);
