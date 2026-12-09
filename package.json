@@ -1,9 +1,9 @@
 {
-  "name": "paseo-channel",
+  "name": "paseo-channels",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Connect messaging bots to Paseo agents and workspaces.",
+  "description": "Bridge IM messages from Feishu (飞书, Lark SDK), DingTalk (钉钉, DingDing), Discord, and Telegram to Paseo agents.",
   "files": [
     "assets/icon.png",
     "assets/settings.png",

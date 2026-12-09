@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath, URL } from 'node:url';
 import { build } from 'esbuild';
 import { chromium, expect, type Browser } from '@playwright/test';
+import { PLUGIN_NAME } from '../shared/identity.ts';
 
 async function openSettings(
   browser: Browser,
@@ -36,7 +37,7 @@ async function openSettings(
       ? `<style>body { margin: 0; }</style>
         <div data-testid="settings-detail-scroll-body" style="height: 100vh; overflow-y: auto">
           <div style="display: flex; flex-direction: column; gap: 12px; padding: 0 12px 12px">
-            <div data-testid="plugin-page-name">Paseo Channel</div>
+            <div data-testid="plugin-page-name">${PLUGIN_NAME}</div>
             <div style="display: contents">${plugin}</div>
             <div>
               <section aria-label="插件详情">

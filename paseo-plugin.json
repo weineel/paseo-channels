@@ -1,12 +1,12 @@
 {
-  "id": "paseo-channel",
-  "name": "Paseo Channel",
-  "description": "Chat with Paseo agents from Feishu, DingTalk, Discord, and Telegram.",
+  "id": "paseo-channels",
+  "name": "Paseo Channels",
+  "description": "Bridge IM messages from Feishu (飞书, Lark SDK), DingTalk (钉钉, DingDing), Discord, and Telegram to Paseo agents.",
   "icon": "assets/icon.png",
   "media": ["assets/settings.png"],
   "translations": {
     "zh-CN": {
-      "description": "通过飞书、钉钉、Discord 和 Telegram 与 Paseo 智能体对话。",
+      "description": "把飞书（Feishu，Lark SDK）、钉钉（DingTalk / DingDing）、Discord 和 Telegram 的即时消息（IM messages）接入 Paseo 智能体。",
       "media": ["assets/settings.zh-CN.png"]
     }
   },

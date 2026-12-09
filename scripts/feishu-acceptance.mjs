@@ -8,11 +8,12 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHostClient } from '@getpaseo/client/node';
 import { resolveFeishuSlots } from './feishu-test-slots.ts';
+import { PLUGIN_ID } from '../shared/identity.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const staging = resolve(root, '.local');
 const home = join(staging, 'acceptance-home');
-const database = join(home, 'plugin-data', 'paseo-channel', 'channel.sqlite');
+const database = join(home, 'plugin-data', PLUGIN_ID, 'channel.sqlite');
 const silent = { debug() {}, info() {}, warn() {}, error() {} };
 const testMarkers = [
   'CHANNEL-DM-42',
@@ -130,7 +131,7 @@ async function main() {
       return (await readFile(join(home, 'local-credential'), 'utf8')).trim();
     },
   });
-  const call = (name, input) => api.invokePluginRpc('paseo-channel', name, input);
+  const call = (name, input) => api.invokePluginRpc(PLUGIN_ID, name, input);
   try {
     await api.connect();
     let list = await call('connections.list', {});

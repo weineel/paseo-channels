@@ -1,6 +1,6 @@
-# Paseo Channel
+# Paseo Channels
 
-通过飞书、钉钉、Discord 和 Telegram 与 Paseo agent 对话。每个机器人有独立的连接、授权成员和消息去向。可以接续已有聊天、在指定工作区为每个会话创建 agent，或在项目下自动创建专属工作区。
+通过飞书（Feishu，使用 Lark SDK）、钉钉（DingTalk，也称 DingDing）、Discord 和 Telegram 与 Paseo agent 对话。每个机器人有独立的连接、授权成员和即时消息去向。可以接续已有聊天、在指定工作区为每个会话创建 agent，或在项目下自动创建专属工作区。
 
 ## 本地安装
 
@@ -9,14 +9,34 @@
 ```sh
 npm ci --omit=dev --ignore-scripts
 paseo plugin install "$PWD"
-paseo plugin ls paseo-channel
+paseo plugin ls paseo-channels
 ```
 
-最后一条命令应显示 `running`。目录源会从这个路径加载插件，请保留安装目录。修改本地源码后，运行 `paseo plugin reload paseo-channel`。
+最后一条命令应显示 `running`。目录源会从这个路径加载插件，请保留安装目录。修改本地源码后，运行 `paseo plugin reload paseo-channels`。
+
+## 迁移本项目的旧开发版
+
+如果此前以 `paseo-channel` 安装了本项目的开发版，可从最初安装时使用的源码 checkout 迁移。保持 daemon 运行，并在运行迁移命令前先确认 `plugin ls` 显示的旧插件来自这个 checkout 的目录或本机 Git URL。新装用户可跳过迁移。
+
+```sh
+channels_daemon_home="${PASEO_HOME:-$HOME/.paseo}"
+paseo plugin ls paseo-channel --home "$channels_daemon_home" --json
+```
+
+确认是本项目的旧插件后，停用它，再用 Node.js 24 或更新版本运行迁移脚本。迁移成功后，安装新插件并确认连接和消息去向。让旧版保持停用，避免两个进程同时使用同一个机器人。
+
+```sh
+paseo plugin disable paseo-channel --home "$channels_daemon_home"
+node scripts/migrate-paseo-channels.ts --home "$channels_daemon_home"
+paseo plugin install git:weineel/paseo-channels --ref v0.1.0 --home "$channels_daemon_home"
+paseo plugin ls paseo-channels --home "$channels_daemon_home"
+```
+
+脚本验证旧安装来源并复制 SQLite 数据库，保留原库、机器人凭据、配对、会话绑定和队列。发现已安装的新插件或新目录中已有数据库时会停止并提示核对。
 
 ## 配置飞书
 
-1. 打开 **Settings → Plugins → Paseo Channel**。首次使用时，在该设备上选择 **Allow on this device**。
+1. 打开 **Settings → Plugins → Paseo Channels**。首次使用时，在该设备上选择 **Allow on this device**。
 2. 点击 **新建连接**，选择 **飞书**，填写连接名称并选择消息去向。把测试应用的 App ID 和 App Secret 填入插件设置页，启用并保存。凭据由 daemon 保存，重新打开表单只显示凭据状态。
 3. 在飞书自建应用中启用机器人能力，并申请 `im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly` 和 `im:message:send_as_bot`。长连接在线后，在开发者后台保存「使用长连接接收事件」，添加「接收消息 v2.0」事件 `im.message.receive_v1` 并发布版本。[飞书长连接文档](https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-)
 4. 在插件设置页为该连接生成配对码，使用自己的飞书账号私聊机器人发送配对码，然后发一条文字测试。群聊需先把机器人加入指定测试群，在插件设置页启用该群和获准成员，再在群内 @ 对应机器人。

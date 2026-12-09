@@ -4,17 +4,27 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadSdk } from '../../server/channels/sdk.ts';
+import { LEGACY_PLUGIN_ID, PLUGIN_ID } from '../../shared/identity.ts';
 
 test('a daemon worker outside the checkout resolves transport SDKs from its registered plugin directory', (t) => {
   const home = mkdtempSync(join(tmpdir(), 'paseo-channel-sdk-test-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const dir = join(home, 'installed plugin');
   const dependency = join(dir, 'node_modules', 'protocol-fixture');
+  const legacy = join(home, 'another plugin');
+  const otherDependency = join(legacy, 'node_modules', 'protocol-fixture');
   mkdirSync(dependency, { recursive: true });
+  mkdirSync(otherDependency, { recursive: true });
   writeFileSync(join(dependency, 'index.js'), 'module.exports = { fromInstalledDirectory: true };');
+  writeFileSync(join(otherDependency, 'index.js'), 'throw new Error("Unrelated plugin");');
   writeFileSync(
     join(home, 'config.json'),
-    JSON.stringify({ plugins: { 'paseo-channel': { source: 'directory', path: dir } } }),
+    JSON.stringify({
+      plugins: {
+        [LEGACY_PLUGIN_ID]: { source: 'directory', path: legacy },
+        [PLUGIN_ID]: { source: 'directory', path: dir },
+      },
+    }),
   );
   assert.deepEqual(loadSdk('protocol-fixture', home), { fromInstalledDirectory: true });
 });
@@ -27,7 +37,7 @@ test('Discord gateway binds the READY bot before messages, and a refused identit
   mkdirSync(fakePackage, { recursive: true });
   writeFileSync(
     join(dir, 'config.json'),
-    JSON.stringify({ plugins: { 'paseo-channel': { source: 'directory', path: join(dir, 'plugin') } } }),
+    JSON.stringify({ plugins: { [PLUGIN_ID]: { source: 'directory', path: join(dir, 'plugin') } } }),
   );
   // The SDK boundary reproduces the gateway's order of events (including a stray pre-READY frame).
   writeFileSync(
@@ -81,7 +91,7 @@ test('Feishu admits events across connections in callback order while names can 
   mkdirSync(dep, { recursive: true });
   writeFileSync(
     join(dir, 'config.json'),
-    JSON.stringify({ plugins: { 'paseo-channel': { source: 'directory', path: plugin } } }),
+    JSON.stringify({ plugins: { [PLUGIN_ID]: { source: 'directory', path: plugin } } }),
   );
   writeFileSync(
     join(dep, 'index.js'),
