@@ -5,6 +5,11 @@
   "type": "module",
   "description": "Connect messaging bots to Paseo agents and workspaces.",
   "files": [
+    "assets/icon.png",
+    "assets/settings.png",
+    "assets/settings.zh-CN.png",
+    "OVERVIEW.md",
+    "OVERVIEW.zh-CN.md",
     "npm-shrinkwrap.json",
     "paseo-plugin.json",
     "index.client.tsx",

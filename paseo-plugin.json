@@ -1,7 +1,15 @@
 {
   "id": "paseo-channel",
   "name": "Paseo Channel",
-  "description": "通过飞书、钉钉、Discord 和 Telegram 连接 Paseo 聊天",
+  "description": "Chat with Paseo agents from Feishu, DingTalk, Discord, and Telegram.",
+  "icon": "assets/icon.png",
+  "media": ["assets/settings.png"],
+  "translations": {
+    "zh-CN": {
+      "description": "通过飞书、钉钉、Discord 和 Telegram 与 Paseo 智能体对话。",
+      "media": ["assets/settings.zh-CN.png"]
+    }
+  },
   "requirements": {
     "paseo": ">=0.19.3"
   },
