@@ -183,10 +183,27 @@ async function readTurn(
         throw new ActionError('此回合包含其他来源的消息，无法单独投递。', knownTurnId);
       }
       const assistant = turn.findLast((e) => e.item.type === 'assistant_message' && e.item.text.trim());
+      const lastResult = turn.findLast((e) => e.item.type === 'error' || e === assistant);
+      // Paseo 0.19.3 appends its terminal diagnostic as an untagged assistant row.
+      // A provider's own error row can instead be a retry, followed by a valid answer.
+      const afterTurn = accumulated[accumulated.findLastIndex((e) => e.turnId === source.turnId) + 1];
+      const systemError =
+        afterTurn &&
+        !afterTurn.turnId &&
+        afterTurn.item.type === 'assistant_message' &&
+        !afterTurn.item.messageId &&
+        afterTurn.item.text.startsWith('[System Error] ');
+      const unresolvedError =
+        systemError ||
+        (lastResult?.item.type === 'error' && !turn.some((entry) => entry.turnMetrics?.length));
       return {
         snapshot,
         seen: true,
         turnId: source.turnId,
+        unresolvedError,
+        latestTurn:
+          accumulated.findLast((e) => e.turnId || e.item.type === 'user_message')?.turnId ===
+          source.turnId,
         text: assistant?.item.type === 'assistant_message' ? assistant.item.text : undefined,
       };
     }
@@ -454,8 +471,11 @@ export class PaseoHost {
         if (turnId && activeId === turnId && pendingApproval) return { ...permissionReply, turnId };
 
         if (turnId && snapshot && (!running || otherTurn)) {
-          if (!otherTurn && snapshot.status === 'error') {
+          if (observation.latestTurn && !otherTurn && snapshot.status === 'error') {
             throw new ActionError('Paseo 回合失败，请在 Paseo 查看详情。', turnId);
+          }
+          if (observation.unresolvedError) {
+            throw new ActionError('原回合出现异常，未能确认最终答复，请在 Paseo 核对。', turnId);
           }
           if (observation.text) return { text: observation.text, turnId };
         }

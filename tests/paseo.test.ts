@@ -23,6 +23,46 @@ test('回复一个已完成的 IM 消息时只取该回合的最终答复', asyn
   });
 });
 
+test('恢复原回合时只在能确认结果时投递，重试活动和后续回合的错误独立判断', async () => {
+  const user = { turnId: 'owned', item: { type: 'user_message', clientMessageId: 'm', text: '请求' } };
+  const progress = { turnId: 'owned', item: { type: 'assistant_message', text: '进行中' } };
+  const retry = { turnId: 'owned', item: { type: 'error', message: 'Provider retry (attempt 1)' } };
+  const warning = {
+    turnId: 'owned',
+    item: { type: 'notification', level: 'warning', message: 'warning' },
+  };
+  const final = { turnId: 'owned', item: { type: 'assistant_message', text: '最终答复' } };
+  const next = {
+    turnId: 'next',
+    item: { type: 'user_message', clientMessageId: 'n', text: '另一请求' },
+  };
+  const systemError = { item: { type: 'assistant_message', text: '[System Error] provider failed' } };
+  const nextRunning = { status: 'running', activeTurn: { turnId: 'next' } };
+  const run = (entries: unknown[], agent: object = nextRunning) => {
+    const api = {
+      agents: {
+        ref: () => ({ timeline: { refetch: async () => ({ entries, agent, hasOlder: false }) } }),
+      },
+    };
+    return new PaseoHost({ api: api as never }).run('agent', 'm', '请求', true, { turnId: 'owned' });
+  };
+  const unconfirmed = (error: unknown) => error instanceof ActionError && error.turnId === 'owned';
+  await assert.rejects(run([user, progress, retry, next]), unconfirmed);
+  await assert.rejects(run([user, progress, systemError, next]), unconfirmed);
+  const reply = { text: '最终答复', turnId: 'owned' };
+  assert.deepEqual(await run([user, progress, retry, final, next]), reply);
+  assert.deepEqual(await run([user, final, warning, next]), reply);
+  assert.deepEqual(
+    await run([user, { ...final, turnMetrics: [{ label: 'model', value: 'gpt' }] }, retry, next]),
+    reply,
+  );
+  await assert.rejects(
+    run([user, { ...final, turnMetrics: [{ label: 'model', value: 'gpt' }] }, systemError, next]),
+    unconfirmed,
+  );
+  assert.deepEqual(await run([user, final, next, systemError], { status: 'error' }), reply);
+});
+
 test('宿主合并外部消息时不把混合答复送给某个群', async () => {
   const page = {
     hasOlder: false,

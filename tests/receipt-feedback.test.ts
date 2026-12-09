@@ -54,7 +54,7 @@ test('飞书按连接选择表情、文字或关闭回执，表情权限不足�
   const cases: Pick<Connection, 'id' | 'receiptFeedback' | 'receiptEmoji' | 'completionReaction'>[] = [
     { id: 'legacy' },
     { id: 'custom', receiptFeedback: 'reaction', receiptEmoji: 'THINKING', completionReaction: true },
-    { id: 'denied' },
+    { id: 'denied', completionReaction: true },
     { id: 'text', receiptFeedback: 'text' },
     { id: 'silent', receiptFeedback: 'off', completionReaction: true },
     { id: 'failed', receiptFeedback: 'off', completionReaction: true },
@@ -89,7 +89,7 @@ test('飞书按连接选择表情、文字或关闭回执，表情权限不足�
   for (const [id, expected] of [
     ['legacy', ['legacy:reaction:m1:OK', 'legacy:answer:m1']],
     ['custom', ['custom:reaction:m1:THINKING', 'custom:answer:m1', 'custom:reaction:m1:DONE']],
-    ['denied', ['denied:reaction:m1:OK', 'denied:answer:m1']],
+    ['denied', ['denied:reaction:m1:OK', 'denied:answer:m1', 'denied:reaction:m1:DONE']],
     ['text', ['text:notice:m1', 'text:answer:m1']],
     ['silent', ['silent:answer:m1', 'silent:reaction:m1:DONE']],
     ['failed', ['failed:answer:m1']],
