@@ -33,6 +33,8 @@ export interface Job {
   answer?: string;
   sentChunks?: number;
   receipts?: Partial<Record<ReplyStage, ReplyReceipt>>;
+  reaction?: { id?: string; emoji: string };
+  completionReaction?: { id?: string };
   startedAt?: number;
   answeredAt?: number;
   failed?: boolean;
@@ -160,6 +162,15 @@ export class Store {
   credentials(id: string): Credentials | undefined {
     const raw = this.db.prepare('SELECT credentials FROM bots WHERE id=?').get(id)?.credentials;
     return typeof raw === 'string' ? JSON.parse(raw) : undefined;
+  }
+  receiptSettings(id: string) {
+    const row = this.row(id);
+    if (row) {
+      const { channel, receiptFeedback, receiptEmoji, completionReaction } = connection.parse(
+        JSON.parse(row.spec),
+      );
+      return { channel, receiptFeedback, receiptEmoji, completionReaction };
+    }
   }
   save(
     input: Connection,
@@ -416,6 +427,8 @@ export class Store {
         outcome,
         turnId: job.turnId,
         receipts: job.receipts,
+        reaction: job.reaction,
+        completionReaction: job.completionReaction,
         replyTo: {
           chatId: job.message.chatId,
           messageId: job.message.id,

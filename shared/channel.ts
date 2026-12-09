@@ -31,6 +31,11 @@ export interface Transport {
   stop(): Promise<void>;
   /** Optional name lookup for a newly bound workspace, after durable admission. */
   chatName?(message: Incoming): Promise<string | undefined>;
+  acknowledge?(
+    message: Incoming,
+    emoji: string,
+    assertCurrent?: () => void,
+  ): Promise<{ reactionId: string }>;
   reply(message: Incoming, text: string, delivery?: Delivery): Promise<void>;
 }
 export interface ChannelAdapter {

@@ -41,6 +41,13 @@ export function normalizeConnection(value: Connection): Connection {
     channel: value.channel,
     name: value.name.trim(),
     enabled: value.enabled,
+    ...(value.channel === 'feishu'
+      ? {
+          receiptFeedback: value.receiptFeedback,
+          receiptEmoji: value.receiptEmoji,
+          completionReaction: value.completionReaction,
+        }
+      : {}),
     route: value.route,
     groups: value.groups.map((group) => ({
       ...group,

@@ -24,11 +24,21 @@ export const group = z.object({
   separateThreads: z.boolean(),
   route: route.optional(),
 });
+export const feishuReceiptEmojis = [
+  { value: 'OK', label: '👌 OK' },
+  { value: 'THUMBSUP', label: '👍 点赞' },
+  { value: 'THINKING', label: '🤔 思考' },
+] as const;
+export const defaultFeishuReceiptEmoji = feishuReceiptEmojis[0].value;
+export const defaultFeishuReceiptFeedback = 'reaction';
 export const connection = z.object({
   id,
   channel,
   name: id,
   enabled: z.boolean(),
+  receiptFeedback: z.enum(['reaction', 'text', 'off']).optional(),
+  receiptEmoji: z.enum(feishuReceiptEmojis.map((emoji) => emoji.value)).optional(),
+  completionReaction: z.boolean().optional(),
   route: route.optional(),
   groups: z.array(group),
   dmOverrides: z.array(z.object({ senderId: id, route })).default([]),

@@ -52,14 +52,12 @@ async function reportDeliveries(api, list) {
         inputMarkers = null,
         markers = null;
       if (agentId && item.turnId) {
-        const page = await host.agents
-          .ref(agentId)
-          .timeline.refetch({
-            direction: 'tail',
-            limit: 150,
-            projection: 'canonical',
-            wholeTurns: true,
-          });
+        const page = await host.agents.ref(agentId).timeline.refetch({
+          direction: 'tail',
+          limit: 150,
+          projection: 'canonical',
+          wholeTurns: true,
+        });
         const turn = page.entries.filter((entry) => entry.turnId === item.turnId);
         const inputs = turn.filter((entry) => entry.item.type === 'user_message');
         if (!page.error && inputs.length === 1 && inputs[0].item.clientMessageId === key) {
@@ -99,6 +97,13 @@ async function reportDeliveries(api, list) {
           timeline,
           inputMarkers,
           markers,
+          reaction: item.reaction && {
+            emoji: item.reaction.emoji,
+            receipt: tag(item.reaction.id),
+          },
+          completionReaction: item.completionReaction && {
+            receipt: tag(item.completionReaction.id),
+          },
           receipts,
         }),
       );

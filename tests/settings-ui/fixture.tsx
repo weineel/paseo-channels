@@ -6,6 +6,20 @@ import { connection, type Catalog, type PublicConnection } from '../../shared/mo
 import { saveRpc, removeRpc } from '../../shared/rpc.ts';
 
 const rows = new Map<string, PublicConnection>();
+if (document.querySelector('#root')?.getAttribute('data-legacy-feishu') === 'true') {
+  rows.set('legacy', {
+    id: 'legacy',
+    channel: 'feishu',
+    name: '已有的飞书机器人',
+    enabled: false,
+    groups: [],
+    dmOverrides: [],
+    revision: 'legacy',
+    owner: null,
+    hasCredentials: false,
+    status: 'disabled',
+  });
+}
 const catalog: Catalog = {
   agents: [{ id: 'a', name: '发布聊天', workspace: '研发', summary: 'Codex / O4' }],
   projects: [

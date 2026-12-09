@@ -12,7 +12,16 @@ import {
 } from '@getpaseo/plugin/client/ui';
 import { channelFields, channelLabels } from '../shared/channel-fields.ts';
 import type { Channel, Credentials } from '../shared/channel.ts';
-import type { Catalog, Connection, Options, PublicConnection, Route } from '../shared/model.ts';
+import {
+  defaultFeishuReceiptEmoji,
+  defaultFeishuReceiptFeedback,
+  feishuReceiptEmojis,
+  type Catalog,
+  type Connection,
+  type Options,
+  type PublicConnection,
+  type Route,
+} from '../shared/model.ts';
 import {
   branchesRpc,
   catalogRpc,
@@ -28,6 +37,11 @@ import { RouteFields } from './routes.tsx';
 import { Rules } from './rules.tsx';
 
 const statuses = { disabled: '已停用', connecting: '连接中', online: '已连接', error: '连接异常' };
+const feishuReceiptModes = [
+  { value: 'reaction', label: '在原消息上回应表情' },
+  { value: 'text', label: '发送文字提示' },
+  { value: 'off', label: '关闭提示' },
+] as const;
 const channels = (Object.keys(channelLabels) as Channel[]).map((value) => ({
   label: channelLabels[value],
   value,
@@ -155,6 +169,7 @@ function ConnectionEditor({
   onSaved(): void;
 }) {
   const [draft, setDraft] = useState<Connection>(initial);
+  const receiptMode = draft.receiptFeedback ?? defaultFeishuReceiptFeedback;
   const [credentials, setCredentials] = useState<Credentials>({});
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
@@ -250,6 +265,31 @@ function ConnectionEditor({
             value={draft.enabled}
             onValueChange={(enabled) => setDraft({ ...draft, enabled })}
           />
+          {draft.channel === 'feishu' && (
+            <>
+              <SettingsSelect
+                label="处理提示"
+                value={receiptMode}
+                options={feishuReceiptModes}
+                onValueChange={(receiptFeedback) => setDraft({ ...draft, receiptFeedback })}
+              />
+              {receiptMode === 'reaction' && (
+                <SettingsSelect
+                  label="回应表情"
+                  hint="建议给飞书应用开通 im:message.reactions:write_only（已有 im:message 权限也可）。"
+                  value={draft.receiptEmoji ?? defaultFeishuReceiptEmoji}
+                  options={feishuReceiptEmojis}
+                  onValueChange={(receiptEmoji) => setDraft({ ...draft, receiptEmoji })}
+                />
+              )}
+              <SettingsSwitch
+                label="完成后添加 DONE 表情"
+                hint="最终答复送达后在原请求上添加 ✅"
+                value={draft.completionReaction ?? false}
+                onValueChange={(completionReaction) => setDraft({ ...draft, completionReaction })}
+              />
+            </>
+          )}
           {current && <Pairing bot={current} />}
         </SettingsCard>
       </SettingsSection>

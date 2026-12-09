@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath, URL } from 'node:url';
 import { build } from 'esbuild';
-import { chromium, expect } from '@playwright/test';
+import { chromium, expect, type Browser } from '@playwright/test';
 
-test('settings saves credentials write-only, validates provider options and routes topic replies per group', async () => {
+async function openSettings(browser: Browser, legacyFeishu = false) {
   const controls = fileURLToPath(new URL('./settings-ui/host-controls.tsx', import.meta.url));
   const client = fileURLToPath(
     new URL('../node_modules/@getpaseo/plugin/dist/client/rpc-context.js', import.meta.url),
@@ -26,16 +26,23 @@ test('settings saves credentials write-only, validates provider options and rout
       },
     ],
   });
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  await page.setContent(`<div id="root" data-legacy-feishu="${legacyFeishu}"></div>`);
+  await page.addScriptTag({ content: outputFiles[0].text });
+  return page;
+}
+
+test('settings saves credentials write-only, validates provider options and routes topic replies per group', async () => {
   const browser = await chromium.launch();
   try {
-    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
-    const errors: string[] = [];
-    page.on('pageerror', (error) => errors.push(error.message));
-    await page.setContent('<div id="root"></div>');
-    await page.addScriptTag({ content: outputFiles[0].text });
+    const page = await openSettings(browser);
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     const field = (name: string) => page.getByLabel(name, { exact: true });
     await button('新建连接').click();
+    await expect(field('处理提示')).toHaveValue('reaction');
+    await expect(field('回应表情')).toHaveValue('OK');
+    await expect(field('完成后添加 DONE 表情')).not.toBeChecked();
+    await field('回应表情').selectOption('THUMBSUP');
     await field('连接名称').fill('飞书测试');
     await field('App ID').fill('test_id');
     await expect(field('App Secret')).toHaveAttribute('type', 'password');
@@ -53,6 +60,7 @@ test('settings saves credentials write-only, validates provider options and rout
     await button('保存连接').click();
     await button('编辑').click();
     await expect(field('App Secret')).toHaveValue('');
+    await expect(field('回应表情')).toHaveValue('THUMBSUP');
     await expect(field('基准分支')).toHaveValue('main');
     await expect(field('思考强度')).toHaveValue('high');
     await button('生成配对码').click();
@@ -89,7 +97,52 @@ test('settings saves credentials write-only, validates provider options and rout
     await button('确认移除').click();
     await expect(button('新建连接')).toBeVisible();
     await expect(button('编辑')).toHaveCount(0);
-    assert.deepEqual(errors, []);
+    assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('legacy Feishu connections persist independent receipt and completion settings', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, true);
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const field = (name: string) => page.getByLabel(name, { exact: true });
+    await button('编辑').click();
+    await expect(field('处理提示')).toHaveValue('reaction');
+    await expect(field('回应表情')).toHaveValue('OK');
+    const completion = field('完成后添加 DONE 表情');
+    await expect(completion).toBeVisible();
+    await expect(completion).not.toBeChecked();
+    await completion.check();
+    for (const mode of ['text', 'off', 'reaction']) {
+      await field('处理提示').selectOption(mode);
+      if (mode === 'reaction') {
+        await field('回应表情').selectOption('THINKING');
+      } else {
+        await expect(field('回应表情')).toHaveCount(0);
+      }
+      await button('保存连接').click();
+      await button('编辑').click();
+      await expect(field('处理提示')).toHaveValue(mode);
+      await expect(completion).toBeChecked();
+    }
+    await expect(field('回应表情')).toHaveValue('THINKING');
+    await completion.uncheck();
+    await button('保存连接').click();
+    await button('编辑').click();
+    await expect(completion).not.toBeChecked();
+    await expect(field('回应表情')).toHaveValue('THINKING');
+    await button('返回连接列表').click();
+    await button('新建连接').click();
+    for (const channel of ['dingtalk', 'discord', 'telegram']) {
+      await field('渠道').selectOption(channel);
+      await expect(field('处理提示')).toHaveCount(0);
+      await expect(field('回应表情')).toHaveCount(0);
+      await expect(completion).toHaveCount(0);
+    }
+    assert.deepEqual(await page.pageErrors(), []);
   } finally {
     await browser.close();
   }

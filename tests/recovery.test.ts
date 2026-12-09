@@ -25,6 +25,8 @@ test('重启恢复已派发回合和已确认分块，已删除的回信目标�
       channel: 'feishu',
       name: '验收',
       enabled: true,
+      receiptFeedback: 'text',
+      completionReaction: true,
       groups: [],
       dmOverrides: [],
       route: { kind: 'agent', agentId: 'a', share: false },
@@ -64,6 +66,11 @@ test('重启恢复已派发回合和已确认分块，已删除的回信目标�
         status('online');
       },
       async stop() {},
+      async acknowledge(msg, emoji) {
+        assert.equal(emoji, 'DONE');
+        sent.push(msg.id + ':DONE');
+        return { reactionId: msg.id + '-reaction' };
+      },
       async reply(msg, text, delivery) {
         if (msg.id === 'gone') throw new Error('原消息已删除');
         if (msg.id === 'partial') {
@@ -105,9 +112,12 @@ test('重启恢复已派发回合和已确认分块，已删除的回信目标�
   assert.deepEqual(executed, [jobs[3].key]);
   assert.deepEqual(sent, [
     'first:已执行的回合',
+    'first:DONE',
     'partial:two chunks',
+    'partial:DONE',
     'last:已收到，正在处理。',
     'last:新的回合',
+    'last:DONE',
   ]);
   const db = new DatabaseSync(join(dir, 'channel.sqlite'), { readOnly: true });
   try {
@@ -123,6 +133,10 @@ test('重启恢复已派发回合和已确认分块，已删除的回信目标�
         ['t2', 'dm', 'gone'],
         ['t3', 'dm', 'last'],
       ],
+    );
+    assert.deepEqual(
+      deliveries.map((delivery) => delivery.completionReaction?.id),
+      ['first-reaction', 'partial-reaction', undefined, 'last-reaction'],
     );
   } finally {
     db.close();

@@ -2,7 +2,13 @@ import { setTimeout, setInterval, clearInterval, clearTimeout } from 'node:timer
 import { ActionError } from './errors.ts';
 import { credentialIdentity } from '../shared/channel-fields.ts';
 import type { Channel, ChannelAdapter, Credentials, ReplyStage, Transport } from '../shared/channel.ts';
-import type { Connection, PublicConnection, Route } from '../shared/model.ts';
+import {
+  defaultFeishuReceiptEmoji,
+  defaultFeishuReceiptFeedback,
+  type Connection,
+  type PublicConnection,
+  type Route,
+} from '../shared/model.ts';
 import { Store, type BoundAgent, type Job } from './store.ts';
 import type { RunOptions } from './paseo.ts';
 
@@ -232,6 +238,8 @@ export class Bridge {
     }
   }
   private async run(job: Job, agent: string, transport: Transport) {
+    const react = async (emoji: string) =>
+      transport.acknowledge?.(job.message, emoji, () => this.assertCurrent(job)).catch(() => undefined);
     const reply = async (text: string, stage: ReplyStage = 'answer') => {
       try {
         await transport.reply(job.message, text, {
@@ -256,7 +264,18 @@ export class Bridge {
       return true;
     };
     if (!job.notified && job.answer === undefined) {
-      await reply('已收到，正在处理。', 'notice');
+      const settings = this.store.receiptSettings(job.bot);
+      const feedback =
+        settings?.channel === 'feishu'
+          ? (settings.receiptFeedback ?? defaultFeishuReceiptFeedback)
+          : 'text';
+      if (feedback === 'reaction' && transport.acknowledge) {
+        const emoji = settings?.receiptEmoji ?? defaultFeishuReceiptEmoji;
+        const receipt = await react(emoji);
+        if (!receipt && this.stopped) return;
+        job.reaction = { emoji, id: receipt?.reactionId };
+      }
+      if (feedback === 'text') await reply('已收到，正在处理。', 'notice');
       job.replyFailures = 0;
       job.sentChunks = 0;
       job.notified = true;
@@ -317,6 +336,16 @@ export class Bridge {
       this.store.update(job);
     }
     const confirmed = await reply(job.answer || '本轮已完成。');
+    if (this.stopped) return;
+    if (confirmed && !job.failed && !job.completionReaction && transport.acknowledge) {
+      const settings = this.store.receiptSettings(job.bot);
+      if (settings?.channel === 'feishu' && settings.completionReaction) {
+        const receipt = await react('DONE');
+        if (!receipt && this.stopped) return;
+        job.completionReaction = { id: receipt?.reactionId };
+        this.store.update(job);
+      }
+    }
     this.store.finish(job, confirmed ? 'delivered' : 'unconfirmed');
     this.waiting.delete(job.seq);
   }

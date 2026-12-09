@@ -68,7 +68,7 @@ export function feishuReply(message: Incoming, text: string, batch: string, inde
 const noop = () => {};
 const logger = { error: noop, warn: noop, info: noop, debug: noop, trace: noop };
 
-function logFailure(stage: 'sdk' | 'identity' | 'socket', error: unknown) {
+function logFailure(stage: 'sdk' | 'identity' | 'socket' | 'reaction', error: unknown) {
   // SDK and HTTP error objects can contain credentials. Only retain allowlisted diagnostics.
   const details = error as {
     code?: unknown;
@@ -194,6 +194,27 @@ export const feishu: ChannelAdapter = {
         entry.name = await lookup;
         if (!entry.name && chatNames.get(message.chatId) === entry) chatNames.delete(message.chatId);
         return entry.name;
+      },
+      async acknowledge(message, emoji, assertCurrent) {
+        if (!client || stopped) throw new Error('飞书连接已停止');
+        assertCurrent?.();
+        try {
+          // The generated messageReaction.create method cannot set a per-request timeout.
+          const response = await client.request<{ code: number; data?: { reaction_id?: string } }>({
+            method: 'POST',
+            url: '/open-apis/im/v1/messages/' + encodeURIComponent(message.id) + '/reactions',
+            data: { reaction_type: { emoji_type: emoji } },
+            timeout: 4000,
+          });
+          if (response.code !== 0)
+            throw Object.assign(new Error('飞书拒绝表情回应'), { code: response.code });
+          const reactionId = response.data?.reaction_id;
+          if (typeof reactionId !== 'string' || !reactionId) throw new Error('缺少飞书表情回执');
+          return { reactionId };
+        } catch (error) {
+          logFailure('reaction', error);
+          throw new Error('飞书表情回应失败，请检查表情权限和原消息状态');
+        }
       },
       async reply(message, text, delivery) {
         if (!client || stopped) throw new Error('飞书连接已停止');
