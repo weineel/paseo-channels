@@ -2,12 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath, URL } from 'node:url';
 import { build } from 'esbuild';
-import { chromium, expect, type Browser } from '@playwright/test';
+import { chromium, expect, type Browser, type Locator, type Page } from '@playwright/test';
 import { PLUGIN_NAME } from '../shared/identity.ts';
 
 async function openSettings(
   browser: Browser,
-  fixture: 'empty' | 'legacy-feishu' | 'route-review' | 'connection-error' = 'empty',
+  fixture: 'empty' | 'legacy-feishu' | 'route-review' | 'connection-error' | 'pair-once-fails' | 'large-catalog' | 'group-names' = 'empty',
   locale = 'zh-CN',
   { hostDetails = false } = {},
 ) {
@@ -26,6 +26,7 @@ async function openSettings(
         setup(build) {
           build.onResolve({ filter: /^@getpaseo\/plugin\/client\/ui$/ }, () => ({ path: controls }));
           build.onResolve({ filter: /^@getpaseo\/plugin\/client$/ }, () => ({ path: client }));
+          build.onResolve({ filter: /^react-native$/ }, () => ({ path: controls }));
         },
       },
     ],
@@ -52,6 +53,81 @@ async function openSettings(
   await page.addScriptTag({ content: outputFiles[0].text });
   return page;
 }
+
+function picker(scope: Page | Locator, label: string) {
+  return scope.getByRole('combobox', { name: label, exact: true });
+}
+
+async function chooseFromPicker(page: Page, label: string, option: string, scope: Page | Locator = page) {
+  await picker(scope, label).click();
+  const list = page.getByRole('listbox', { name: label, exact: true });
+  await list.getByRole('option', { name: option, exact: true }).click();
+  await expect(list).toBeHidden();
+}
+
+test('catalog pickers keep long lists in view and search by name and ID', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'large-catalog', 'zh-CN', { hostDetails: true });
+    const viewport = { width: 390, height: 440 };
+    await page.setViewportSize(viewport);
+    await page.getByRole('button', { name: '新建连接', exact: true }).click();
+    await page.getByLabel('消息去向', { exact: true }).selectOption('agent');
+    const trigger = picker(page, 'Paseo 聊天');
+    await trigger.click();
+
+    const search = page.getByRole('searchbox', { name: '搜索选项', exact: true });
+    const list = page.getByRole('listbox', { name: 'Paseo 聊天', exact: true });
+    await expect(search).toBeFocused();
+    await expect(list.getByRole('option', { name: '验收聊天 80', exact: true })).toHaveCount(1);
+    const [bounds, scroll] = await Promise.all([
+      list.boundingBox(),
+      list.evaluate((element) => ({
+        overflow: getComputedStyle(element).overflowY,
+        contentHeight: element.scrollHeight,
+        visibleHeight: element.clientHeight,
+      })),
+    ]);
+    assert.ok(bounds && bounds.y >= 0 && bounds.y + bounds.height <= viewport.height);
+    assert.match(scroll.overflow, /^(auto|scroll)$/);
+    assert.ok(scroll.contentHeight > scroll.visibleHeight);
+    await list.evaluate((element) => { element.scrollTop = element.scrollHeight; });
+    await expect(list.getByRole('option', { name: '验收聊天 80', exact: true })).toBeInViewport();
+    await expect(search).toBeInViewport();
+
+    await search.fill('不存在的聊天');
+    await expect(list.getByRole('option')).toHaveCount(0);
+    await expect(page.getByText('没有匹配的选项', { exact: true })).toBeVisible();
+    await search.fill('验收聊天 80');
+    await expect(list.getByRole('option')).toHaveText('验收聊天 80');
+    await search.fill('FIXTURE-AGENT-53');
+    await expect(list.getByRole('option')).toHaveText('验收聊天 53');
+    await search.press('ArrowDown');
+    await search.press('Enter');
+    await expect(list).toBeHidden();
+    await expect(trigger).toHaveText('验收聊天 53');
+    await expect(trigger).toBeFocused();
+
+    await trigger.click();
+    await expect(search).toHaveValue('');
+    const selected = list.getByRole('option', { name: '验收聊天 53', exact: true });
+    await expect(selected).toHaveAttribute('aria-selected', 'true');
+    await expect(selected).toBeInViewport();
+    await search.press('Escape');
+    await expect(list).toBeHidden();
+    await expect(trigger).toBeFocused();
+
+    await page.getByLabel('消息去向', { exact: true }).selectOption('workspace');
+    await picker(page, '工作区').click();
+    await search.fill('fixture-workspace-76');
+    await page.getByRole('listbox', { name: '工作区', exact: true })
+      .getByRole('option', { name: '验收工作区 76', exact: true }).click();
+    await expect(picker(page, '工作区')).toHaveText('验收工作区 76');
+    assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
 
 test('settings show the failed connection stage and error code in the host language', async () => {
   const browser = await chromium.launch();
@@ -93,17 +169,105 @@ test('settings use the host language and keep the draft when it changes', async 
   }
 });
 
+test('new connections generate a pairing code in one click once their required fields are filled', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser);
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const field = (name: string) => page.getByLabel(name, { exact: true });
+    const generateCode = button('生成配对码');
+    const root = page.locator('#root');
+
+    await button('新建连接').click();
+    await expect(generateCode).toBeDisabled();
+    await field('App ID').fill('test_id');
+    await field('App Secret').fill('SYNTHETIC');
+    await expect(generateCode).toBeDisabled();
+    await field('连接名称').fill('飞书配对测试');
+    await expect(generateCode).toBeEnabled();
+    await field('启用连接').uncheck();
+    await expect(generateCode).toBeDisabled();
+    await field('启用连接').check();
+    await expect(generateCode).toBeEnabled();
+    await field('渠道').selectOption('discord');
+    await expect(generateCode).toBeDisabled();
+    await field('渠道').selectOption('feishu');
+    await expect(generateCode).toBeDisabled();
+    await field('App ID').fill('test_id');
+    await field('App Secret').fill(' ');
+    await expect(generateCode).toBeDisabled();
+    await field('App Secret').fill('SYNTHETIC');
+    await expect(generateCode).toBeEnabled();
+
+    await generateCode.click();
+    await expect(page.getByRole('heading', { name: '飞书配对测试', exact: true })).toBeVisible();
+    await expect(page.getByText('12345678', { exact: false })).toBeVisible();
+    await expect(field('App ID')).toHaveValue('');
+    await expect(field('App Secret')).toHaveValue('');
+    await expect(root).toHaveAttribute('data-rpc-mutations', 'save,pair');
+    await button('重新生成').click();
+    await expect(root).toHaveAttribute('data-rpc-mutations', 'save,pair,pair');
+    assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('pairing failure after the first save allows a retry without creating another connection', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'pair-once-fails');
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const field = (name: string) => page.getByLabel(name, { exact: true });
+    const generateCode = button('生成配对码');
+    const root = page.locator('#root');
+
+    await button('新建连接').click();
+    await field('连接名称').fill('飞书重试测试');
+    await field('App ID').fill('test_id');
+    await field('App Secret').fill('SYNTHETIC');
+    await expect(generateCode).toBeEnabled();
+    await generateCode.click();
+    await expect(page.getByText('生成配对码失败，请检查连接后重试。', { exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '飞书重试测试', exact: true })).toBeVisible();
+    await expect(field('App Secret')).toHaveValue('');
+    await expect(root).toHaveAttribute('data-rpc-mutations', 'save,pair');
+
+    await generateCode.click();
+    await expect(page.getByText('12345678', { exact: false })).toBeVisible();
+    await expect(root).toHaveAttribute('data-rpc-mutations', 'save,pair,pair');
+    assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
+
 test('settings saves credentials write-only, validates provider options and routes topic replies per group', async () => {
   const browser = await chromium.launch();
   try {
     const page = await openSettings(browser, 'empty', 'zh-CN', { hostDetails: true });
-    await page.setViewportSize({ width: 390, height: 400 });
+    await page.setViewportSize({ width: 390, height: 300 });
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     const field = (name: string) => page.getByLabel(name, { exact: true });
-    await button('新建连接').click();
     const generateCode = button('生成配对码');
+    async function expectConnectionSetupOrder() {
+      const controls = field('启用连接')
+        .or(field('App ID'))
+        .or(field('App Secret'))
+        .or(generateCode)
+        .or(field('更新进度消息'));
+      const labels = await controls.evaluateAll((elements) =>
+        elements.map((element) => element.getAttribute('aria-label') ?? element.textContent),
+      );
+      assert.deepEqual(labels, ['启用连接', 'App ID', 'App Secret', '生成配对码', '更新进度消息']);
+    }
+    await button('新建连接').click();
     await expect(generateCode).toBeDisabled();
-    await expect(page.getByText('启用并保存连接后即可生成配对码。')).toBeVisible();
+    await expectConnectionSetupOrder();
+    const credentials = page.getByRole('group', { name: '机器人凭据', exact: true });
+    await expect(credentials.getByLabel('App ID', { exact: true })).toBeVisible();
+    await expect(credentials.getByLabel('App Secret', { exact: true })).toBeVisible();
+    await expect(page.getByText('填写连接名称和凭据后，生成配对码时会先保存连接。')).toBeVisible();
     await expect(field('处理提示')).toHaveValue('reaction');
     await expect(field('回应表情')).toHaveValue('Typing');
     await expect(field('完成后添加 DONE 表情')).toBeChecked();
@@ -113,30 +277,38 @@ test('settings saves credentials write-only, validates provider options and rout
     await expect(field('App Secret')).toHaveAttribute('type', 'password');
     await field('App Secret').fill('SYNTHETIC');
     await field('消息去向').selectOption('project');
-    await field('项目').selectOption('p');
+    await chooseFromPicker(page, '项目', '研发项目');
     await field('创建独立 Git worktree').check();
-    await field('基准分支').selectOption('main');
-    await field('Provider').selectOption('codex');
-    await field('模型').selectOption('m');
-    await button('保存连接').click();
+    await chooseFromPicker(page, '基准分支', 'main');
+    await chooseFromPicker(page, 'Provider', 'Codex');
+    await chooseFromPicker(page, '模型', '模型一');
+    await generateCode.click();
     await expect(page.getByText('请选择该模型支持的思考强度')).toBeVisible();
-    await expect(generateCode).toBeDisabled();
-    await field('思考强度').selectOption('high');
-    await field('运行模式').selectOption('ro');
+    await expect(generateCode).toBeEnabled();
+    await expect(page.locator('#root')).not.toHaveAttribute('data-rpc-mutations', /.+/);
+    await chooseFromPicker(page, '思考强度', '高');
+    await chooseFromPicker(page, '运行模式', '只读');
+    await page.getByTestId('settings-detail-scroll-body').evaluate((body) => {
+      body.scrollTop = body.scrollHeight;
+    });
     await expect(generateCode).not.toBeInViewport();
     await button('保存连接').click();
     await expect(page.getByRole('heading', { name: '飞书测试', exact: true })).toBeVisible();
     await expect(generateCode).toBeEnabled();
     await expect(generateCode).toBeInViewport();
+    await expectConnectionSetupOrder();
+    const savedCredentials = page.getByRole('group', { name: '凭据已配置', exact: true });
+    await expect(savedCredentials.getByText('留空沿用已保存的凭据。更新时请填写所有凭据字段。')).toBeVisible();
+    await expect(savedCredentials.getByLabel('App ID', { exact: true })).toHaveValue('');
     await expect(field('App Secret')).toHaveValue('');
     await expect(field('回应表情')).toHaveValue('OK');
-    await expect(field('基准分支')).toHaveValue('main');
-    await expect(field('思考强度')).toHaveValue('high');
+    await expect(picker(page, '基准分支')).toHaveText('main');
+    await expect(picker(page, '思考强度')).toHaveText('高');
     await generateCode.click();
     await expect(page.getByText('12345678', { exact: false })).toBeVisible();
     await button('添加群').click();
-    await field('选择最近的群').selectOption('oc_test');
-    await field('从近期发送者中添加到白名单').selectOption('ou_test');
+    await chooseFromPicker(page, '选择最近的群', '测试群');
+    await chooseFromPicker(page, '从近期发送者中添加到白名单', 'ou_test');
     await page.getByLabel('每个话题独立会话').check();
     await button('应用规则').click();
     await button('保存连接').click();
@@ -148,15 +320,15 @@ test('settings saves credentials write-only, validates provider options and rout
     await expect(field('每个话题独立会话')).toBeChecked();
     const editGroup = page.getByRole('region', { name: '编辑群规则' });
     await editGroup.getByLabel('消息去向').selectOption('agent');
-    await editGroup.getByLabel('Paseo 聊天').selectOption('a');
+    await chooseFromPicker(page, 'Paseo 聊天', '发布聊天', editGroup);
     await expect(editGroup.getByText('研发 Codex / O4')).toBeVisible();
     await expect(editGroup.getByLabel('每个话题独立会话')).toHaveCount(0);
     await editGroup.getByLabel('允许多个 IM 会话共享').check();
     await button('应用规则').click();
     await field('消息去向').selectOption('workspace');
-    await field('工作区').selectOption('w');
+    await chooseFromPicker(page, '工作区', '研发工作区');
     await field('创建 agent 的方式').selectOption('profile');
-    await field('智能体配置文件').selectOption('qa');
+    await chooseFromPicker(page, '智能体配置文件', '测试助手');
     await expect(page.getByText('测试助手 Codex / Quick / Default')).toBeVisible();
     await field('启用连接').uncheck();
     await button('保存连接').click();
@@ -372,7 +544,19 @@ test('进度设置按连接回读，关闭后隐藏从属项并保留钉钉模�
     await field('启用连接').uncheck();
     await field('进度卡片模板 ID').fill(' card-example ');
     await field('最终答复位置').selectOption('reply');
-    await field('进度详细程度').selectOption('stages');
+    const detail = field('进度详细程度');
+    await expect(detail.locator('option:checked')).toHaveText('阶段和工具');
+    if (await page.evaluate(() => CSS.supports('appearance', 'base-select'))) {
+      await expect(detail.locator('option:checked')).toHaveCSS('background-color', 'rgb(234, 234, 234)');
+      await expect(detail.locator('option:not(:checked)')).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+      await detail.press('Space');
+      await expect(detail.locator('option:focus')).toHaveText('阶段和工具');
+      await page.keyboard.press('ArrowUp');
+      await page.keyboard.press('Enter');
+    } else {
+      await detail.selectOption('stages');
+    }
+    await expect(detail.locator('option:checked')).toHaveText('仅阶段');
     await field('更新进度消息').uncheck();
     for (const label of ['最终答复位置', '进度详细程度', '进度卡片模板 ID']) {
       await expect(field(label)).toHaveCount(0);
@@ -397,6 +581,42 @@ test('进度设置按连接回读，关闭后隐藏从属项并保留钉钉模�
   }
 });
 
+test('group rule actions share a right-aligned footer on narrow screens', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'legacy-feishu');
+    await page.setViewportSize({ width: 360, height: 640 });
+    await page.getByRole('button', { name: '编辑', exact: true }).click();
+    const groups = page.getByRole('region', { name: '已启用的群' });
+    const rule = page.getByRole('region', { name: '编辑群规则' });
+    const actions = rule.getByRole('group', { name: '规则操作', exact: true });
+    const buttons = actions.getByRole('button');
+
+    await groups.getByRole('button', { name: '编辑', exact: true }).click();
+    await expect(buttons).toHaveText(['移除规则', '取消', '应用规则']);
+    const [section, footer, remove, cancel, apply] = await Promise.all([
+      rule.boundingBox(),
+      actions.boundingBox(),
+      ...['移除规则', '取消', '应用规则'].map((name) =>
+        actions.getByRole('button', { name, exact: true }).boundingBox()),
+    ]);
+    assert.ok(section && footer && remove && cancel && apply);
+    expect(remove.y + remove.height / 2).toBeCloseTo(cancel.y + cancel.height / 2, 0);
+    expect(cancel.y + cancel.height / 2).toBeCloseTo(apply.y + apply.height / 2, 0);
+    expect(remove.x + remove.width).toBeLessThan(cancel.x);
+    expect(cancel.x + cancel.width).toBeLessThan(apply.x);
+    expect(apply.x + apply.width).toBeLessThanOrEqual(section.x + section.width);
+    expect(section.x + section.width - apply.x - apply.width).toBeLessThanOrEqual(24);
+    expect(footer.y + footer.height).toBeCloseTo(section.y + section.height, 0);
+
+    await actions.getByRole('button', { name: '取消', exact: true }).click();
+    await groups.getByRole('button', { name: '添加群', exact: true }).click();
+    await expect(buttons).toHaveText(['取消', '应用规则']);
+  } finally {
+    await browser.close();
+  }
+});
+
 test('group access modes preserve members and an empty blocklist allows everyone in that group', async () => {
   const browser = await chromium.launch();
   try {
@@ -413,7 +633,7 @@ test('group access modes preserve members and an empty blocklist allows everyone
     await expect(page.getByText(/仅连接所有者和名单内成员可在本群 @ 机器人/)).toBeVisible();
     await field('群授权模式').selectOption('blocklist');
     await expect(field('禁止调用的成员 ID')).toHaveValue('ou_saved');
-    await field('从近期发送者中添加到黑名单').selectOption('ou_test');
+    await chooseFromPicker(page, '从近期发送者中添加到黑名单', 'ou_test');
     await expect(field('禁止调用的成员 ID')).toHaveValue('ou_saved, ou_test');
     await expect(page.getByText(/名单内成员（包括连接所有者）不能在本群调用/)).toBeVisible();
     await field('群授权模式').selectOption('allowlist');
@@ -461,6 +681,29 @@ test('an unavailable bound workspace prompts its owner to reselect the destinati
     await page.getByRole('region', { name: '连接操作' }).getByRole('button', { name: '返回连接列表' }).click();
     await button('新建连接').click();
     await expect(page.getByText(warning, { exact: false })).toHaveCount(0);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('enabled groups display names with ID fallback and keep manually configured groups out of recent mentions', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'group-names');
+    await page.getByRole('button', { name: '编辑', exact: true }).click();
+    const groups = page.getByRole('region', { name: '已启用的群' });
+    await expect(groups.getByText('测试群', { exact: false })).toBeVisible();
+    await expect(groups.getByText('手动配置的群', { exact: false })).toBeVisible();
+    await expect(groups.getByText('oc_denied', { exact: false })).toBeVisible();
+    await expect(groups.getByText('oc_manual', { exact: false })).toHaveCount(0);
+
+    await groups.getByRole('button', { name: '添加群', exact: true }).click();
+    const recent = page.getByRole('combobox', { name: '选择最近的群', exact: true });
+    await recent.click();
+    const options = page.getByRole('listbox', { name: '选择最近的群', exact: true });
+    await expect(options.getByRole('option', { name: '测试群', exact: true })).toBeVisible();
+    await expect(options.getByRole('option', { name: '手动配置的群', exact: true })).toHaveCount(0);
+    await expect(options.getByRole('option', { name: 'oc_denied', exact: true })).toHaveCount(0);
   } finally {
     await browser.close();
   }

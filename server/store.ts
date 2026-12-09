@@ -348,6 +348,15 @@ export class Store {
       )
       .all(bot) as unknown as { chatId: string; name: string; senderId: string }[];
   }
+  configuredGroupIds(bot: string) {
+    const row = this.row(bot);
+    return row ? connection.parse(JSON.parse(row.spec)).groups.map(({ chatId }) => chatId) : [];
+  }
+  fillDiscoveryName(bot: string, chatId: string, name: string) {
+    this.db
+      .prepare("UPDATE discoveries SET name=? WHERE bot=? AND chat=? AND (name=chat OR name='')")
+      .run(name, bot, chatId);
+  }
   accept(bot: string, message: Incoming): 'paired' | 'queued' | undefined {
     return this.atomic(() => {
       const row = this.row(bot);
@@ -364,8 +373,11 @@ export class Store {
       }
       if (message.kind === 'group' && message.mentioned && row.owner) {
         this.db
-          .prepare('INSERT OR REPLACE INTO discoveries(bot,chat,sender,name,seen) VALUES(?,?,?,?,?)')
-          .run(bot, message.chatId, message.senderId, message.chatName ?? message.chatId, Date.now());
+          .prepare(`INSERT INTO discoveries(bot,chat,sender,name,seen) VALUES(?,?,?,?,?)
+            ON CONFLICT(bot,chat,sender) DO UPDATE SET
+              name=CASE WHEN excluded.name=excluded.chat THEN discoveries.name ELSE excluded.name END,
+              seen=excluded.seen`)
+          .run(bot, message.chatId, message.senderId, message.chatName?.trim() || message.chatId, Date.now());
         this.db
           .prepare(
             'DELETE FROM discoveries WHERE bot=? AND rowid NOT IN (SELECT rowid FROM discoveries WHERE bot=? ORDER BY seen DESC,rowid DESC LIMIT 100)',

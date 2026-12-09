@@ -1,5 +1,6 @@
 import { useCallback, useState } from 'react';
-import { useRpc } from '@getpaseo/plugin/client';
+import { Pressable, Text, View } from 'react-native';
+import { useRpc, type PluginSurfaceProps } from '@getpaseo/plugin/client';
 import {
   SettingsAction,
   SettingsCard,
@@ -27,12 +28,14 @@ function splitIds(text: string) {
 export function Rules({
   connection,
   catalog,
+  surface,
   saved,
   update,
   onEditing,
 }: {
   connection: Connection;
   catalog?: Catalog;
+  surface: PluginSurfaceProps;
   saved: boolean;
   update(value: Connection): void;
   onEditing(editing: boolean): void;
@@ -42,13 +45,22 @@ export function Rules({
   const [inputVersion, setInputVersion] = useState(0);
   const [error, setError] = useState<'chooseOrEnterGroupId' | 'enterSenderId'>();
   const discover = useRpc(discoveriesRpc);
-  const load = useCallback(() => discover({ id: connection.id }), [discover, connection.id]);
-  const observations = useResource(saved && rule?.tag === 'group' ? load : null);
+  const load = useCallback(
+    () => discover({ id: connection.id, includeConfigured: true }),
+    [discover, connection.id],
+  );
+  const hasConfiguredGroups = connection.groups.length > 0;
+  const observations = useResource(saved && (hasConfiguredGroups || rule?.tag === 'group') ? load : null);
+  const chatNames = new Map<string, string>();
+  for (const { chatId, name } of observations.data ?? []) {
+    if (name && name !== chatId && !chatNames.has(chatId)) chatNames.set(chatId, name);
+  }
   function open(next?: Rule) {
     setRule(next);
     setError(undefined);
     setInputVersion((value) => value + 1);
     onEditing(!!next);
+    if (next?.tag === 'group' && hasConfiguredGroups && saved) observations.refresh();
   }
   function apply(remove = false) {
     if (!rule) return;
@@ -85,7 +97,7 @@ export function Rules({
             {connection.groups.map((group, index) => (
               <SettingsAction
                 key={group.chatId + index}
-                label={group.chatId}
+                label={chatNames.get(group.chatId) ?? group.chatId}
                 hint={t(group.accessMode === 'blocklist' ? 'blocklistSummary' : 'allowlistSummary', {
                   count: group.members.length,
                 })}
@@ -135,14 +147,15 @@ export function Rules({
     rule.tag === 'group' ? (rule.group.route ?? connection.route) : rule.direct.route;
   const editingExisting =
     rule.index < (rule.tag === 'group' ? connection.groups : connection.dmOverrides).length;
-  const chats = new Map(observations.data?.map((event) => [event.chatId, event.name || event.chatId]));
+  const recent = (observations.data ?? []).filter((event) => event.senderId !== undefined);
+  const recentChats = new Set(recent.map(({ chatId }) => chatId));
   const members =
     rule.tag === 'group'
       ? [
           ...new Set(
-            observations.data
-              ?.filter((event) => event.chatId === rule.group.chatId)
-              .map((event) => event.senderId),
+            recent.flatMap(({ chatId, senderId }) =>
+              chatId === rule.group.chatId && senderId ? [senderId] : [],
+            ),
           ),
         ]
       : [];
@@ -150,6 +163,17 @@ export function Rules({
     if (rule.tag === 'group') setRule({ ...rule, group: { ...rule.group, ...partial } });
   };
   const blocklist = rule.tag === 'group' && rule.group.accessMode === 'blocklist';
+  const { colors } = surface.theme;
+  const actions = [
+    ...(editingExisting ? [{
+      label: t('removeRule'),
+      hint: t('removeRuleHint'),
+      tone: 'danger',
+      onPress: () => apply(true),
+    }] : []),
+    { label: t('cancel'), hint: t('discardRule'), tone: 'neutral', onPress: () => open() },
+    { label: t('applyRule'), hint: t('applyRuleHint'), tone: 'primary', onPress: () => apply() },
+  ];
   return (
     <SettingsSection title={rule.tag === 'group' ? t('editGroup') : t('editDirectMessage')}>
       <SettingsCard>
@@ -163,11 +187,12 @@ export function Rules({
                 onPress={observations.refresh}
               />
             )}
-            {!!chats.size && (
+            {!!recentChats.size && (
               <Picker
                 label={t('chooseRecentGroup')}
-                choices={[...chats].map(([id, name]) => ({ id, name }))}
-                value={chats.has(rule.group.chatId) ? rule.group.chatId : ''}
+                surface={surface}
+                choices={[...recentChats].map((id) => ({ id, name: chatNames.get(id) ?? id }))}
+                value={recentChats.has(rule.group.chatId) ? rule.group.chatId : ''}
                 onChange={(chatId) => {
                   setGroup({ chatId, members: [] });
                   setInputVersion((value) => value + 1);
@@ -199,6 +224,7 @@ export function Rules({
             {!!members.length && (
               <Picker
                 label={t(blocklist ? 'blockRecentSender' : 'allowRecentSender')}
+                surface={surface}
                 choices={members.map((id) => ({ id, name: id }))}
                 value=""
                 onChange={(id) => {
@@ -209,6 +235,7 @@ export function Rules({
               />
             )}
             <RouteFields
+              surface={surface}
               value={rule.group.route}
               catalog={catalog}
               onChange={(route) => setGroup({ route })}
@@ -230,6 +257,7 @@ export function Rules({
               onChangeText={(senderId) => setRule({ ...rule, direct: { ...rule.direct, senderId } })}
             />
             <RouteFields
+              surface={surface}
               required
               value={rule.direct.route}
               catalog={catalog}
@@ -240,11 +268,48 @@ export function Rules({
           </>
         )}
         {error && <SettingsRow label={t(error)} />}
-        <SettingsAction label={t('applyRuleHint')} actionLabel={t('applyRule')} onPress={() => apply()} />
-        {editingExisting && (
-          <SettingsAction label={t('removeRuleHint')} actionLabel={t('removeRule')} onPress={() => apply(true)} />
-        )}
-        <SettingsAction label={t('discardRule')} actionLabel={t('cancel')} onPress={() => open()} />
+        <View
+          role="group"
+          accessibilityLabel={t('ruleActions')}
+          style={{
+            flexDirection: 'row',
+            justifyContent: 'flex-end',
+            gap: 8,
+            paddingHorizontal: 16,
+            paddingVertical: 10,
+            borderTopWidth: 1,
+            borderTopColor: colors.border,
+          }}
+        >
+          {actions.map(({ label, hint, tone, onPress }) => (
+            <Pressable
+              key={tone}
+              accessibilityRole="button"
+              accessibilityHint={hint}
+              onPress={onPress}
+              style={{
+                minHeight: surface.layout.platform === 'web' ? 36 : 44,
+                flexShrink: 1,
+                justifyContent: 'center',
+                paddingHorizontal: 12,
+                paddingVertical: 5,
+                borderWidth: 1,
+                borderColor: tone === 'primary' ? colors.accent : colors.border,
+                borderRadius: 999,
+                backgroundColor: tone === 'primary' ? colors.accent : colors.surface1,
+              }}
+            >
+              <Text style={{
+                color: tone === 'primary' ? colors.accentForeground : tone === 'danger' ? colors.statusDanger : colors.foreground,
+                fontSize: 13,
+                fontWeight: '600',
+                textAlign: 'center',
+              }}>
+                {label}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
       </SettingsCard>
     </SettingsSection>
   );

@@ -24,6 +24,7 @@ import {
   saveRpc,
 } from '../shared/rpc.ts';
 import { ConnectionActions } from './connection-actions.tsx';
+import { CredentialFields } from './credentials.tsx';
 import { FeedbackSettings } from './feedback.tsx';
 import { normalizeConnection, readCredentials } from './form.ts';
 import { SettingsError, useSettingsTranslation, type SettingsTranslator } from './i18n.ts';
@@ -117,49 +118,47 @@ async function validateRoute(
     throw new SettingsError((t) => t('chooseAvailableMode'));
 }
 
-function Pairing({ bot }: { bot?: PublicConnection }) {
+type PairingResult = {
+  ticket?: { code: string; expiresAt: number };
+  error?: 'pairingFailed';
+};
+
+function Pairing({
+  bot,
+  hint,
+  disabled,
+  result,
+  onGenerate,
+}: {
+  bot?: PublicConnection;
+  hint: string;
+  disabled: boolean;
+  result?: PairingResult;
+  onGenerate(): void;
+}) {
   const { t, locale } = useSettingsTranslation();
-  const pair = useRpc(pairRpc);
-  const [ticket, setTicket] = useState<{ code: string; expiresAt: number }>();
-  const [error, setError] = useState<'pairingFailed' | 'copyCodeFailed'>();
-  const [pending, setPending] = useState(false);
-  useEffect(() => {
-    if (!ticket) return;
-    const timer = setTimeout(() => setTicket(undefined), Math.max(0, ticket.expiresAt - Date.now()));
-    return () => clearTimeout(timer);
-  }, [ticket]);
-  async function generate() {
-    if (!bot) return;
-    setPending(true);
-    setError(undefined);
-    setTicket(undefined);
-    try {
-      setTicket(await pair({ id: bot.id }));
-    } catch {
-      setError('pairingFailed');
-    } finally {
-      setPending(false);
-    }
-  }
+  const [copyFailed, setCopyFailed] = useState(false);
+  const ticket = result?.ticket;
+  const error = ticket && copyFailed ? 'copyCodeFailed' : result?.error;
   if (bot?.owner) return <SettingsRow label={t('pairedOwner')} hint={bot.owner} />;
-  const canPair = bot?.enabled && bot.hasCredentials;
   return (
     <>
       <SettingsAction
         label={t('pairOwner')}
-        hint={t(canPair ? 'pairOwnerHint' : 'pairAfterSave')}
+        hint={hint}
         actionLabel={ticket ? t('regenerateCode') : t('generateCode')}
-        disabled={pending || !canPair}
-        onPress={() => void generate()}
+        disabled={disabled}
+        onPress={() => {
+          setCopyFailed(false);
+          onGenerate();
+        }}
       />
       {ticket && (
         <SettingsAction
           label={ticket.code}
           hint={t('pairingCodeExpiry', { time: new Date(ticket.expiresAt).toLocaleTimeString(locale) })}
           actionLabel={t('copyCode')}
-          onPress={() =>
-            void copyText(ticket.code).catch(() => setError('copyCodeFailed'))
-          }
+          onPress={() => void copyText(ticket.code).then(() => setCopyFailed(false), () => setCopyFailed(true))}
         />
       )}
       {error && <SettingsRow label={t(error)} />}
@@ -231,6 +230,7 @@ function ConnectionEditor({
   initial,
   current,
   revision,
+  initialPairing,
   revealPairing,
   close,
   onSaved,
@@ -239,9 +239,10 @@ function ConnectionEditor({
   initial: Connection;
   current?: PublicConnection;
   revision?: string;
+  initialPairing?: PairingResult;
   revealPairing?: boolean;
   close(): void;
-  onSaved(created?: PublicConnection): void;
+  onSaved(created?: PublicConnection, pairing?: PairingResult): void;
   surface: PluginSurfaceProps;
 }) {
   const { t, locale } = useSettingsTranslation();
@@ -252,64 +253,101 @@ function ConnectionEditor({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [editingRule, setEditingRule] = useState(false);
   const [error, setError] = useState<SettingsError>();
+  const [pairing, setPairing] = useState(initialPairing);
   const save = useRpc(saveRpc),
     remove = useRpc(removeRpc),
+    pair = useRpc(pairRpc),
     getCatalog = useRpc(catalogRpc);
   const getOptions = useRpc(optionsRpc),
     getBranches = useRpc(branchesRpc);
   const catalog = useResource(useCallback(() => getCatalog({}), [getCatalog]));
-  async function submit(action: 'save' | 'remove') {
-    if (busyRef.current) return;
+  const canPair = draft.enabled && (current
+    ? current.enabled && current.hasCredentials
+    : Boolean(draft.name.trim()) && channelFields[draft.channel].every(({ key }) => credentials[key]?.trim()));
+  const pairingHint = !draft.enabled || (current && !canPair)
+    ? t('pairAfterSave')
+    : current ? t('pairOwnerHint') : t('pairOnCreateHint');
+  useEffect(() => {
+    const ticket = pairing?.ticket;
+    if (!ticket) return;
+    const timer = setTimeout(() => setPairing(undefined), Math.max(0, ticket.expiresAt - Date.now()));
+    return () => clearTimeout(timer);
+  }, [pairing]);
+
+  async function saveDraft() {
+    const connection = normalizeConnection(draft);
+    const replacement = readCredentials(
+      connection.channel,
+      credentials,
+      !!current?.hasCredentials || !connection.enabled,
+    );
+    const changes: Array<[Route | undefined, Route | undefined]> = [
+      [connection.route, initial.route],
+    ];
+    for (const group of connection.groups) {
+      changes.push([
+        group.route,
+        initial.groups.find((previous) => previous.chatId === group.chatId)?.route,
+      ]);
+    }
+    for (const dm of connection.dmOverrides) {
+      changes.push([
+        dm.route,
+        initial.dmOverrides.find((previous) => previous.senderId === dm.senderId)?.route,
+      ]);
+    }
+    for (const [route, previous] of changes) {
+      if (route && route !== previous)
+        await validateRoute(route, catalog.data, getOptions, getBranches);
+    }
+    const saved = await save({
+      connection,
+      expectedRevision: revision ?? null,
+      ...(replacement ? { credentials: replacement } : {}),
+    });
+    setCredentials({});
+    return saved.connection;
+  }
+
+  async function requestPairing(id: string): Promise<PairingResult> {
+    try {
+      return { ticket: await pair({ id }) };
+    } catch {
+      return { error: 'pairingFailed' };
+    }
+  }
+
+  async function submit(action: 'save' | 'remove' | 'pair') {
+    if (busyRef.current || (action === 'pair' && (!canPair || editingRule || confirmDelete))) return;
     busyRef.current = true;
     setBusy(true);
     setError(undefined);
     try {
-      let created: PublicConnection | undefined;
       if (action === 'remove') {
         if (!revision) return;
         await remove({ id: initial.id, expectedRevision: revision });
-      } else {
-        const connection = normalizeConnection(draft);
-        const replacement = readCredentials(
-          connection.channel,
-          credentials,
-          !!current?.hasCredentials || !connection.enabled,
-        );
-        const changes: Array<[Route | undefined, Route | undefined]> = [
-          [connection.route, initial.route],
-        ];
-        for (const group of connection.groups) {
-          changes.push([
-            group.route,
-            initial.groups.find((previous) => previous.chatId === group.chatId)?.route,
-          ]);
-        }
-        for (const dm of connection.dmOverrides) {
-          changes.push([
-            dm.route,
-            initial.dmOverrides.find((previous) => previous.senderId === dm.senderId)?.route,
-          ]);
-        }
-        for (const [route, previous] of changes) {
-          if (route && route !== previous)
-            await validateRoute(route, catalog.data, getOptions, getBranches);
-        }
-        const saved = await save({
-          connection,
-          expectedRevision: revision ?? null,
-          ...(replacement ? { credentials: replacement } : {}),
-        });
-        if (!revision) created = saved.connection;
+        onSaved();
+        return;
       }
-      setCredentials({});
-      onSaved(created);
+      if (action === 'pair' && current) {
+        setPairing(undefined);
+        setPairing(await requestPairing(current.id));
+        return;
+      }
+      const saved = await saveDraft();
+      if (action === 'pair') {
+        if (!saved) throw new SettingsError((t) => t('connectionChanged'));
+        onSaved(saved, await requestPairing(saved.id));
+      } else {
+        onSaved(revision ? undefined : saved);
+      }
     } catch (reason) {
       if (reason instanceof SettingsError) {
         setError(reason);
       } else if (reason instanceof Error && reason.message.includes('连接已更新')) {
         setError(new SettingsError((t) => t('connectionChanged')));
       } else {
-        setError(new SettingsError((t) => t(action === 'save' ? 'saveFailed' : 'actionFailed')));
+        setError(new SettingsError((t) => t(action === 'remove' ? 'actionFailed' : 'saveFailed')));
       }
     } finally {
       busyRef.current = false;
@@ -351,15 +389,6 @@ function ConnectionEditor({
             value={draft.enabled}
             onValueChange={(enabled) => setDraft({ ...draft, enabled })}
           />
-          <Pairing bot={current} />
-        </SettingsCard>
-      </ConnectionSection>
-      <FeedbackSettings
-        connection={draft}
-        onChange={(patch) => setDraft((previous) => ({ ...previous, ...patch }))}
-      />
-      <SettingsSection title={t('botCredentials')}>
-        <SettingsCard>
           {!!current?.lastUnconfirmed && (
             <SettingsRow
               label={t('replyUnconfirmed')}
@@ -368,21 +397,26 @@ function ConnectionEditor({
               })}
             />
           )}
-          {!!current?.hasCredentials && (
-            <SettingsRow label={t('credentialsConfigured')} hint={t('credentialsConfiguredHint')} />
-          )}
-          {channelFields[draft.channel].map((field) => (
-            <SettingsInput
-              key={draft.channel + field.key}
-              label={field.label}
-              secureTextEntry={field.secret}
-              onChangeText={(value) =>
-                setCredentials((previous) => ({ ...previous, [field.key]: value }))
-              }
-            />
-          ))}
+          <CredentialFields
+            channel={draft.channel}
+            configured={Boolean(current?.hasCredentials)}
+            onChange={(key, value) => setCredentials((previous) => ({ ...previous, [key]: value }))}
+            surface={surface}
+          />
+          <Pairing
+            bot={current}
+            hint={pairingHint}
+            disabled={busy || editingRule || confirmDelete || !canPair}
+            result={pairing}
+            onGenerate={() => void submit('pair')}
+          />
         </SettingsCard>
-      </SettingsSection>
+      </ConnectionSection>
+      <FeedbackSettings
+        connection={draft}
+        surface={surface}
+        onChange={(patch) => setDraft((previous) => ({ ...previous, ...patch }))}
+      />
       <SettingsSection title={t('defaultDestination')}>
         <SettingsCard>
           {current?.needsRouteReview && (
@@ -399,6 +433,7 @@ function ConnectionEditor({
             />
           )}
           <RouteFields
+            surface={surface}
             value={draft.route}
             catalog={catalog.data}
             onChange={(route) => setDraft({ ...draft, route })}
@@ -406,6 +441,7 @@ function ConnectionEditor({
         </SettingsCard>
       </SettingsSection>
       <Rules
+        surface={surface}
         connection={draft}
         catalog={catalog.data}
         update={setDraft}
@@ -444,28 +480,30 @@ function SettingsContent({ surface }: { surface: PluginSurfaceProps }) {
   const [editing, setEditing] = useState<{
     initial: Connection;
     original?: PublicConnection;
+    pairing?: PairingResult;
     revealPairing?: boolean;
   }>();
-  function open(bot?: PublicConnection, revealPairing?: boolean) {
-    setEditing({ initial: bot ?? createConnection(), original: bot, revealPairing });
+  function open(bot?: PublicConnection) {
+    setEditing({ initial: bot ?? createConnection(), original: bot });
   }
   function close() {
     setEditing(undefined);
     state.refresh();
   }
   if (editing) {
-    const { initial, original, revealPairing } = editing;
+    const { initial, original, pairing, revealPairing } = editing;
     return (
       <ConnectionEditor
         key={`${initial.id}:${original ? 'saved' : 'draft'}`}
         initial={initial}
         revision={original?.revision}
         current={original && (state.data?.find((bot) => bot.id === initial.id) ?? original)}
+        initialPairing={pairing}
         revealPairing={revealPairing}
         close={close}
-        onSaved={(created) => {
+        onSaved={(created, pairing) => {
           if (created) {
-            open(created, true);
+            setEditing({ initial: created, original: created, pairing, revealPairing: true });
             state.refresh();
           } else {
             close();

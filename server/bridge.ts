@@ -37,6 +37,8 @@ interface Live {
   connectionError?: ConnectionError;
   retry?: ReturnType<typeof setTimeout>;
 }
+const groupNameBatchSize = 8;
+
 export class Bridge {
   private live = new Map<string, Live>();
   private active = new Map<string, Promise<void>>();
@@ -53,6 +55,43 @@ export class Bridge {
 
   list(): PublicConnection[] {
     return this.store.list().map((c) => this.liveConnection(c));
+  }
+  async discoveries(id: string, includeConfigured = false) {
+    if (this.stopped) return [];
+    const observations = this.store.discoveries(id);
+    const observed = new Set(observations.map(({ chatId }) => chatId));
+    const configured = includeConfigured
+      ? this.store.configuredGroupIds(id).filter((chatId) => !observed.has(chatId))
+      : [];
+    const groups = new Set([...observed, ...configured]);
+    const names = new Map<string, string>();
+    for (const { chatId, name } of observations) {
+      if (name && name !== chatId && !names.has(chatId)) names.set(chatId, name);
+    }
+    const entry = this.live.get(id);
+    const lookup = entry?.transport.chatName?.bind(entry.transport);
+    if (entry?.status === 'online' && lookup) {
+      const missing = [...groups].filter((chatId) => !names.has(chatId));
+      for (let offset = 0; offset < missing.length; offset += groupNameBatchSize) {
+        const batch = missing.slice(offset, offset + groupNameBatchSize);
+        const results = await Promise.all(
+          batch.map(async (chatId) => {
+            const name = await lookup({ kind: 'group', chatId }).catch(() => undefined);
+            return { chatId, name: name?.trim() };
+          }),
+        );
+        if (this.stopped || this.live.get(id) !== entry) return observations;
+        for (const { chatId, name } of results) {
+          if (!name || name === chatId) continue;
+          this.store.fillDiscoveryName(id, chatId, name);
+          names.set(chatId, name);
+        }
+      }
+    }
+    return [
+      ...observations.map((row) => ({ ...row, name: names.get(row.chatId) ?? row.chatId })),
+      ...configured.map((chatId) => ({ chatId, name: names.get(chatId) ?? chatId })),
+    ];
   }
   private liveConnection(c: PublicConnection): PublicConnection {
     const entry = this.live.get(c.id);

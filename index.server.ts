@@ -23,7 +23,7 @@ export default function contribute(server: PluginServerContext) {
   });
   const bridge = new Bridge(store, host, adapters);
   server.handle(listRpc, () => bridge.list());
-  server.handle(discoveriesRpc, ({ id }) => store.discoveries(id));
+  server.handle(discoveriesRpc, ({ id, includeConfigured }) => bridge.discoveries(id, includeConfigured));
   server.handle(pairRpc, ({ id }) => store.pair(id));
   server.handle(saveRpc, async (input) => ({
     connection: await bridge.save(input.connection, input.credentials, input.expectedRevision),

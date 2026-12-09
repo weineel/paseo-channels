@@ -1,5 +1,5 @@
 import { useCallback } from 'react';
-import { useRpc } from '@getpaseo/plugin/client';
+import { useRpc, type PluginSurfaceProps } from '@getpaseo/plugin/client';
 import {
   SettingsAction,
   SettingsInput,
@@ -12,10 +12,12 @@ import { branchesRpc, optionsRpc } from '../shared/rpc.ts';
 import { newLaunch, newRoute } from './form.ts';
 import { useSettingsTranslation } from './i18n.ts';
 import { useResource } from './resources.ts';
+import { SearchableSelect } from './searchable-select.tsx';
 
 type Choice = { id: string; name: string };
 
 export function Picker({
+  surface,
   label,
   value,
   choices,
@@ -23,6 +25,7 @@ export function Picker({
   placeholder,
   disabled,
 }: {
+  surface: PluginSurfaceProps;
   label: string;
   value: string;
   choices?: Choice[];
@@ -39,22 +42,27 @@ export function Picker({
     options.push({ label: choices ? t('unavailableChoice', { value }) : value, value });
   }
   return (
-    <SettingsSelect
+    <SearchableSelect
+      surface={surface}
       label={label}
       value={value}
       options={options}
       onValueChange={onChange}
       disabled={disabled || !choices}
+      searchPlaceholder={t('searchOptions')}
+      noResults={t('noMatchingOptions')}
     />
   );
 }
 
 function ProviderFields({
+  surface,
   launch,
   set,
   workspaceId,
   projectId,
 }: {
+  surface: PluginSurfaceProps;
   launch: Extract<Launch, { kind: 'provider' }>;
   set(value: Launch): void;
   workspaceId?: string;
@@ -75,6 +83,7 @@ function ProviderFields({
         <SettingsAction label={t('modelModeLoadFailed')} actionLabel={t('retry')} onPress={state.refresh} />
       )}
       <Picker
+        surface={surface}
         label={t('model')}
         choices={state.data?.models}
         value={launch.model}
@@ -84,6 +93,7 @@ function ProviderFields({
       />
       {!!model?.thinking.length && (
         <Picker
+          surface={surface}
           label={t('reasoningEffort')}
           choices={model.thinking}
           value={launch.thinking ?? ''}
@@ -92,6 +102,7 @@ function ProviderFields({
       )}
       {!!state.data?.modes.length && (
         <Picker
+          surface={surface}
           label={t('runMode')}
           choices={state.data.modes}
           value={launch.mode ?? ''}
@@ -110,12 +121,14 @@ function ProviderFields({
 }
 
 function LaunchFields({
+  surface,
   launch,
   set,
   catalog,
   workspaceId,
   projectId,
 }: {
+  surface: PluginSurfaceProps;
   launch: Launch;
   set(value: Launch): void;
   catalog?: Catalog;
@@ -141,6 +154,7 @@ function LaunchFields({
       {launch.kind === 'profile' ? (
         <>
           <Picker
+            surface={surface}
             label={t('agentProfile')}
             value={launch.profileId}
             choices={catalog?.profiles}
@@ -151,6 +165,7 @@ function LaunchFields({
       ) : (
         <>
           <Picker
+            surface={surface}
             label="Provider"
             choices={catalog?.providers}
             value={launch.provider}
@@ -158,7 +173,7 @@ function LaunchFields({
               set({ kind: 'provider', provider, model: '', systemPrompt: launch.systemPrompt })
             }
           />
-          <ProviderFields launch={launch} set={set} workspaceId={workspaceId} projectId={projectId} />
+          <ProviderFields surface={surface} launch={launch} set={set} workspaceId={workspaceId} projectId={projectId} />
         </>
       )}
     </>
@@ -166,9 +181,11 @@ function LaunchFields({
 }
 
 function BranchField({
+  surface,
   route,
   set,
 }: {
+  surface: PluginSurfaceProps;
   route: Extract<Route, { kind: 'project' }>;
   set(value: Route): void;
 }) {
@@ -192,6 +209,7 @@ function BranchField({
             <SettingsAction label={t('branchesLoadFailed')} actionLabel={t('retry')} onPress={state.refresh} />
           )}
           <Picker
+            surface={surface}
             label={t('baseBranch')}
             value={route.baseBranch ?? ''}
             choices={state.data?.map((id) => ({ id, name: id }))}
@@ -205,12 +223,14 @@ function BranchField({
 }
 
 export function RouteFields({
+  surface,
   value,
   onChange,
   catalog,
   emptyLabel,
   required = false,
 }: {
+  surface: PluginSurfaceProps;
   value?: Route;
   onChange(route?: Route): void;
   catalog?: Catalog;
@@ -235,6 +255,7 @@ export function RouteFields({
       {value?.kind === 'agent' && (
         <>
           <Picker
+            surface={surface}
             label={t('paseoChat')}
             value={value.agentId}
             choices={catalog?.agents}
@@ -252,12 +273,14 @@ export function RouteFields({
       {value?.kind === 'workspace' && (
         <>
           <Picker
+            surface={surface}
             label={t('workspace')}
             choices={catalog?.workspaces}
             value={value.workspaceId}
             onChange={(workspaceId) => onChange({ ...value, workspaceId })}
           />
           <LaunchFields
+            surface={surface}
             launch={value.launch}
             catalog={catalog}
             set={(launch) => onChange({ ...value, launch })}
@@ -268,15 +291,17 @@ export function RouteFields({
       {value?.kind === 'project' && (
         <>
           <Picker
+            surface={surface}
             label={t('project')}
             choices={catalog?.projects}
             value={value.projectId}
             onChange={(projectId) => onChange({ ...value, projectId, baseBranch: undefined })}
           />
           {catalog?.projects.find((item) => item.id === value.projectId)?.git && (
-            <BranchField route={value} set={onChange} />
+            <BranchField surface={surface} route={value} set={onChange} />
           )}
           <LaunchFields
+            surface={surface}
             launch={value.launch}
             catalog={catalog}
             set={(launch) => onChange({ ...value, launch })}

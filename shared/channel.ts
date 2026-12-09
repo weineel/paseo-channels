@@ -41,8 +41,10 @@ export interface Delivery {
 export interface Transport {
   start(): Promise<void>;
   stop(): Promise<void>;
-  /** Optional name lookup for a newly bound workspace, after durable admission. */
-  chatName?(message: Incoming): Promise<string | undefined>;
+  /** Optional lookup of the display name for a group or direct conversation. */
+  chatName?(
+    chat: { kind: 'group'; chatId: string } | { kind: 'dm'; chatId: string; senderId: string },
+  ): Promise<string | undefined>;
   acknowledge?(
     message: Incoming,
     emoji: string,

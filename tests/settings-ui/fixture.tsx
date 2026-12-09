@@ -7,7 +7,7 @@ import {
 import type { PluginSurfaceProps } from '@getpaseo/plugin/client';
 import { ChannelSettings } from '../../client/settings.tsx';
 import { connection, type Catalog, type PublicConnection } from '../../shared/model.ts';
-import { pairRpc, saveRpc, removeRpc } from '../../shared/rpc.ts';
+import { discoveriesRpc, pairRpc, saveRpc, removeRpc } from '../../shared/rpc.ts';
 
 const rows = new Map<string, PublicConnection>();
 const root = document.getElementById('root')!;
@@ -74,6 +74,20 @@ if (fixture === 'legacy-feishu' || fixture === 'route-review') {
     }),
   });
 }
+if (fixture === 'group-names') {
+  rows.set('named-groups', {
+    id: 'named-groups',
+    channel: 'feishu',
+    name: '群名验收机器人',
+    enabled: true,
+    groups: ['oc_test', 'oc_manual', 'oc_denied'].map((chatId) => ({ chatId, members: [], separateThreads: false })),
+    dmOverrides: [],
+    revision: 'groups',
+    owner: 'ou_owner',
+    hasCredentials: true,
+    status: 'online',
+  });
+}
 const catalog: Catalog = {
   agents: [{ id: 'a', name: '发布聊天', workspace: '研发', summary: 'Codex / O4' }],
   projects: [
@@ -84,7 +98,20 @@ const catalog: Catalog = {
   providers: [{ id: 'codex', name: 'Codex' }],
   profiles: [{ id: 'qa', name: '测试助手', summary: 'Codex / Quick / Default' }],
 };
+if (fixture === 'large-catalog') {
+  for (let number = 1; number <= 80; number += 1) {
+    catalog.agents.push({
+      id: `fixture-agent-${number}`,
+      name: `验收聊天 ${number}`,
+      workspace: '研发',
+      summary: 'Codex / O4',
+    });
+    catalog.workspaces.push({ id: `fixture-workspace-${number}`, name: `验收工作区 ${number}` });
+  }
+}
 let revision = 0;
+let rejectNextPair = fixture === 'pair-once-fails';
+const mutations: string[] = [];
 async function invoke(method: string, input: unknown) {
   switch (method) {
     case 'paseo.catalog':
@@ -96,11 +123,21 @@ async function invoke(method: string, input: unknown) {
       };
     case 'paseo.branches':
       return ['main', 'release'];
-    case 'connections.discoveries':
+    case 'connections.discoveries': {
+      if (fixture === 'group-names' && discoveriesRpc.input.parse(input).includeConfigured) {
+        return [
+          { chatId: 'oc_test', senderId: 'ou_test', name: '测试群' },
+          { chatId: 'oc_manual', name: '手动配置的群' },
+          { chatId: 'oc_denied', name: 'oc_denied' },
+        ];
+      }
       return [{ chatId: 'oc_test', senderId: 'ou_test', name: '测试群' }];
+    }
     case 'connections.list':
       return [...rows.values()];
     case 'connections.save': {
+      mutations.push('save');
+      root.dataset.rpcMutations = mutations.join(',');
       const command = saveRpc.input.parse(input);
       const item = connection.parse(command.connection),
         prior = rows.get(item.id);
@@ -116,9 +153,15 @@ async function invoke(method: string, input: unknown) {
       return { connection: saved };
     }
     case 'connections.pair': {
+      mutations.push('pair');
+      root.dataset.rpcMutations = mutations.join(',');
       const { id } = pairRpc.input.parse(input);
       const bot = rows.get(id);
       if (!bot?.enabled || !bot.hasCredentials) throw new Error('连接不可配对');
+      if (rejectNextPair) {
+        rejectNextPair = false;
+        throw new Error('模拟配对失败');
+      }
       return { code: '12345678', expiresAt: Date.now() + 60_000 };
     }
     case 'connections.remove': {

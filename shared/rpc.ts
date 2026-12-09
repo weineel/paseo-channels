@@ -44,6 +44,6 @@ export const branchesRpc = defineRpc({
 });
 export const discoveriesRpc = defineRpc({
   name: 'connections.discoveries',
-  input: byId,
-  output: z.array(z.object({ chatId: z.string(), name: z.string(), senderId: z.string() })),
+  input: byId.extend({ includeConfigured: z.boolean().optional() }),
+  output: z.array(z.object({ chatId: z.string(), name: z.string(), senderId: z.string().optional() })),
 });

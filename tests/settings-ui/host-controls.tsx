@@ -1,10 +1,81 @@
-import type { ComponentProps } from 'react';
+import type { AriaRole, ComponentProps, CSSProperties, ReactNode } from 'react';
 import type * as ui from '@getpaseo/plugin/client/ui';
+
+type NativeStyle = CSSProperties & {
+  paddingHorizontal?: CSSProperties['padding'];
+  paddingVertical?: CSSProperties['padding'];
+};
+type NativeProps = {
+  children?: ReactNode;
+  style?: NativeStyle;
+  role?: AriaRole;
+  accessibilityLabel?: string;
+  accessibilityHint?: string;
+};
+
+function nativeStyle(style: NativeStyle = {}): CSSProperties {
+  const { paddingHorizontal, paddingVertical, ...rest } = style;
+  return {
+    paddingLeft: paddingHorizontal,
+    paddingRight: paddingHorizontal,
+    paddingTop: paddingVertical,
+    paddingBottom: paddingVertical,
+    borderTopStyle: rest.borderTopWidth ? 'solid' : undefined,
+    borderStyle: rest.borderWidth ? 'solid' : undefined,
+    ...rest,
+  };
+}
+
+export function View({ children, style, role, accessibilityLabel }: NativeProps) {
+  return (
+    <div
+      role={role}
+      aria-label={accessibilityLabel}
+      style={{ display: 'flex', flexDirection: 'column', ...nativeStyle(style) }}
+    >
+      {children}
+    </div>
+  );
+}
+
+export function Text({ children, style }: NativeProps) {
+  return <span style={nativeStyle(style)}>{children}</span>;
+}
+
+export function Pressable({
+  children,
+  style,
+  onPress,
+  accessibilityLabel,
+  accessibilityHint,
+}: NativeProps & { onPress(): void }) {
+  return (
+    <button
+      type="button"
+      aria-label={accessibilityLabel}
+      aria-description={accessibilityHint}
+      onClick={onPress}
+      style={{ display: 'flex', flexDirection: 'column', ...nativeStyle(style) }}
+    >
+      {children}
+    </button>
+  );
+}
 
 // The harness supplies the host-owned widgets; all plugin screen logic and the RPC client are real.
 export function Icon({ name, size }: ComponentProps<typeof ui.Icon>) {
   return <span aria-hidden="true" data-host-icon={name} style={{ width: size, height: size }} />;
 }
+
+export function FlatList() {
+  throw new Error('Native list is unavailable in the web settings fixture');
+}
+
+export const Modal = {
+  Content() {
+    throw new Error('Native modal is unavailable in the web settings fixture');
+  },
+};
 
 export function SettingsSection({ title, children }: ComponentProps<typeof ui.SettingsSection>) {
   return (
@@ -17,10 +88,10 @@ export function SettingsSection({ title, children }: ComponentProps<typeof ui.Se
 export function SettingsCard({ children }: ComponentProps<typeof ui.SettingsCard>) {
   return <div>{children}</div>;
 }
-export function SettingsRow({ label, hint }: ComponentProps<typeof ui.SettingsRow>) {
+export function SettingsRow({ label, hint, children }: ComponentProps<typeof ui.SettingsRow>) {
   return (
     <div>
-      {label} {hint}
+      {label} {hint} {children}
     </div>
   );
 }
