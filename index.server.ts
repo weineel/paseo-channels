@@ -17,7 +17,10 @@ import { dataDirectory, paseoHome } from './server/data.ts';
 
 export default function contribute(server: PluginServerContext) {
   const store = new Store(dataDirectory(paseoHome));
-  const host = new PaseoHost({ home: paseoHome });
+  const host = new PaseoHost({
+    home: paseoHome,
+    wasCanceled: (agentId, turnId) => store.wasCanceled(agentId, turnId),
+  });
   const bridge = new Bridge(store, host, adapters);
   server.handle(listRpc, () => bridge.list());
   server.handle(discoveriesRpc, ({ id }) => store.discoveries(id));
@@ -35,8 +38,12 @@ export default function contribute(server: PluginServerContext) {
     host.options(provider, workspaceId, projectId),
   );
   server.handle(branchesRpc, ({ projectId }) => host.branches(projectId));
+  const removeTurnHook = server.addHook('agent.turn.after', async ({ agent, turnId, outcome }) => {
+    if (turnId && outcome.kind === 'canceled') store.recordCanceled(agent.id, turnId);
+  });
   void bridge.start();
   return async () => {
+    removeTurnHook();
     try {
       await Promise.all([bridge.stop(), host.close()]);
     } finally {

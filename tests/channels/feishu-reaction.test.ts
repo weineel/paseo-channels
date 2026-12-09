@@ -4,9 +4,10 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { ReactionRejectedError } from '../../server/errors.ts';
 import type { Incoming } from '../../shared/channel.ts';
 
-test('飞书用当前机器人在原消息添加表情，返回平台回执并遮蔽权限错误中的凭据', async (t) => {
+test('飞书在原话题回复折叠卡片、原位更新、撤下回执，并遮蔽权限错误中的凭据', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'channel-feishu-reaction-'));
   t.mock.property(process, 'env', { ...process.env, PASEO_HOME: home });
   t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -32,7 +33,12 @@ test('飞书用当前机器人在原消息添加表情，返回平台回执并�
     if (path.includes('/auth/')) data = { code: 0, tenant_access_token: 'fixture', expire: 3600 };
     else if (path.endsWith('/bot/v3/info')) data = { code: 0, bot: { open_id: 'bot' } };
     else {
-      sent.push({ path, method: config.method, timeout: config.timeout, body: JSON.parse(config.data) });
+      sent.push({
+        path,
+        method: config.method,
+        timeout: config.timeout,
+        body: config.data && JSON.parse(config.data),
+      });
       if (reject)
         throw Object.assign(new Error('sensitive SDK message'), {
           code: 'ERR_BAD_REQUEST',
@@ -61,14 +67,17 @@ test('飞书用当前机器人在原消息添加表情，返回平台回执并�
   };
   assert.ok(transport.acknowledge);
   assert.deepEqual(await transport.acknowledge(msg, 'OK'), { reactionId: 'platform-reaction-id' });
-  assert.deepEqual(sent, [
-    {
-      path: '/open-apis/im/v1/messages/om_event/reactions',
-      method: 'post',
-      timeout: 4000,
-      body: { reaction_type: { emoji_type: 'OK' } },
-    },
-  ]);
+  assert.deepEqual(
+    [...sent],
+    [
+      {
+        path: '/open-apis/im/v1/messages/om_event/reactions',
+        method: 'post',
+        timeout: 4000,
+        body: { reaction_type: { emoji_type: 'OK' } },
+      },
+    ],
+  );
   assert.deepEqual(warnings, []);
 
   const revoked = Error('permission revoked');
@@ -83,8 +92,11 @@ test('飞书用当前机器人在原消息添加表情，返回平台回执并�
   for (const failure of [{ code: 99991672, msg: 'sensitive response' }, { code: 0, data: {} }, null]) {
     result = failure;
     reject = failure === null;
-    await assert.rejects(transport.acknowledge(msg, 'THUMBSUP'), {
-      message: '飞书表情回应失败，请检查表情权限和原消息状态',
+    await assert.rejects(transport.acknowledge(msg, 'Typing'), (error) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, '飞书表情回应失败，请检查表情权限和原消息状态');
+      assert.equal(error instanceof ReactionRejectedError, failure?.code !== 0);
+      return true;
     });
   }
   assert.equal(sent.length, 4);
@@ -94,7 +106,65 @@ test('飞书用当前机器人在原消息添加表情，返回平台回执并�
     '[paseo-channel] feishu reaction failed',
     '[paseo-channel] feishu reaction failed (ERR_BAD_REQUEST, 403, 99991672)',
   ]);
+  result = {
+    code: 0,
+    data: { message_id: 'om_card', chat_id: 'oc_chat', parent_id: 'om_event', thread_id: 'omt_thread' },
+  };
+  reject = false;
+  const view = { title: '执行中', details: '读取 · 运行中' };
+  const receipt = await transport.startProgress!(msg, view);
+  assert.deepEqual(receipt, {
+    messageId: 'om_card',
+    chatId: 'oc_chat',
+    parentId: 'om_event',
+    threadId: 'omt_thread',
+  });
+  assert.equal(sent[4].path, '/open-apis/im/v1/messages/om_event/reply');
+  const reply = sent[4].body as {
+    msg_type: string;
+    reply_in_thread: boolean;
+    content: string;
+    uuid: string;
+  };
+  assert.equal(reply.msg_type, 'interactive');
+  assert.equal(reply.reply_in_thread, true);
+  const card = JSON.parse(reply.content);
+  assert.equal(card.schema, '2.0');
+  assert.equal(card.config.update_multi, true);
+  assert.equal(card.body.elements[0].expanded, false);
+  assert.equal(card.body.elements[0].elements[0].text.content, view.details);
+  assert.equal(card.body.elements[0].header.title.content, view.title);
+  await transport.startProgress!(msg, view);
+  assert.equal((sent[5].body as { uuid: string }).uuid, reply.uuid);
+
+  result = { code: 0 };
+  const answer = '<at id=all></at>\n最终答复';
+  assert.equal(await transport.updateProgress!(msg, receipt!, { ...view, answer }), true);
+  assert.equal(sent[6].method, 'patch');
+  assert.equal(sent[6].path, '/open-apis/im/v1/messages/om_card');
+  const updated = JSON.parse((sent[6].body as { content: string }).content);
+  assert.equal(updated.config.update_multi, true);
+  assert.deepEqual(updated.body.elements[0].text, { tag: 'plain_text', content: answer });
+  assert.equal(updated.body.elements[1].tag, 'collapsible_panel');
+  assert.equal(
+    await transport.updateProgress!(msg, receipt!, { ...view, answer: '文'.repeat(11000) }),
+    false,
+  );
+  assert.equal(sent.length, 7);
+  await transport.removeReaction!(msg, 'platform-reaction-id');
+  await transport.removeNotice!(msg, { messageId: 'om_notice', chatId: msg.chatId });
+  assert.deepEqual(
+    sent.slice(7).map(({ path, method }) => [method, path]),
+    [
+      ['delete', '/open-apis/im/v1/messages/om_event/reactions/platform-reaction-id'],
+      ['delete', '/open-apis/im/v1/messages/om_notice'],
+    ],
+  );
+  result = { code: 231011 };
+  await transport.removeReaction!(msg, 'platform-reaction-id');
+  result = { code: 230110 };
+  await transport.removeNotice!(msg, { messageId: 'om_notice', chatId: msg.chatId });
   await transport.stop();
   await assert.rejects(transport.acknowledge(msg, 'OK'), /连接已停止/);
-  assert.equal(sent.length, 4);
+  assert.equal(sent.length, 11);
 });

@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import type { ChannelAdapter, Incoming } from '../../shared/channel.ts';
+import type { ChannelAdapter, Incoming, ProgressView } from '../../shared/channel.ts';
 import { credential, textChunks } from './common.ts';
 
 interface BotUser {
@@ -52,22 +52,59 @@ function normalize(message: TelegramMessage, bot: BotUser): Incoming | null {
 }
 
 function botApi(fetcher: typeof fetch, token: string, signal: AbortSignal) {
-  return async function api<T>(method: string, body: object): Promise<T> {
+  return async function api<T>(method: string, body: object, timeoutMs = 40000): Promise<T> {
     try {
       const response = await fetcher('https://api.telegram.org/bot' + token + '/' + method, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body),
-        signal: AbortSignal.any([signal, AbortSignal.timeout(40000)]),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
         redirect: 'error',
       });
-      const envelope = (await response.json()) as { ok: boolean; result: T };
+      const envelope = (await response.json()) as { ok: boolean; result: T; description?: string };
       if (response.ok && envelope.ok) return envelope.result;
+      // A repeated edit after an unconfirmed response has already delivered this view.
+      if (
+        method === 'editMessageText' &&
+        response.status === 400 &&
+        envelope.description?.startsWith('Bad Request: message is not modified')
+      )
+        return envelope.result;
     } catch {
       /* Fetch exceptions can include the bot token in the URL. */
     }
     throw new Error(`Telegram ${method} 失败`);
   };
+}
+
+function topicTarget(message: Incoming) {
+  return {
+    chat_id: message.chatId,
+    ...(message.threadId ? { message_thread_id: Number(message.threadId) } : {}),
+  };
+}
+
+function replyTarget(message: Incoming) {
+  return {
+    ...topicTarget(message),
+    reply_parameters: {
+      message_id: Number(message.replyData?.messageId),
+      allow_sending_without_reply: false,
+    },
+  };
+}
+
+function richProgress(view: ProgressView) {
+  const details = view.details || view.title;
+  // Bot API rich messages allow 32,768 Unicode characters, including nested blocks.
+  const text = view.title + details + (view.answer ?? '');
+  if (text.length > 32768 && [...text].length > 32768) return undefined;
+  const panel = {
+    type: 'details',
+    summary: view.title,
+    blocks: [{ type: 'paragraph', text: details }],
+  };
+  return { blocks: view.answer ? [{ type: 'paragraph', text: view.answer }, panel] : [panel] };
 }
 
 async function getBot(api: ReturnType<typeof botApi>) {
@@ -135,17 +172,54 @@ export function telegramAdapter(fetcher: typeof fetch = fetch): ChannelAdapter {
           controller.abort();
           await poll;
         },
+        async typing(message) {
+          await api('sendChatAction', { ...topicTarget(message), action: 'typing' }, 4000);
+        },
+        async startProgress(message, view) {
+          const richMessage = richProgress(view);
+          if (!richMessage) return undefined;
+          const result = await api<{ message_id: number }>(
+            'sendRichMessage',
+            {
+              ...replyTarget(message),
+              rich_message: richMessage,
+            },
+            4000,
+          );
+          if (!result || !Number.isSafeInteger(result.message_id) || result.message_id <= 0)
+            throw new Error('Telegram 未返回进度消息标识');
+          return {
+            messageId: String(result.message_id),
+            chatId: message.chatId,
+            threadId: message.threadId,
+          };
+        },
+        async updateProgress(message, receipt, view) {
+          const richMessage = richProgress(view);
+          if (!richMessage || (receipt.chatId && receipt.chatId !== message.chatId)) return false;
+          await api<void>(
+            'editMessageText',
+            {
+              chat_id: message.chatId,
+              message_id: Number(receipt.messageId),
+              rich_message: richMessage,
+            },
+            4000,
+          );
+          return true;
+        },
         async reply(message, text, delivery) {
           for (const chunk of textChunks(text, 4096, delivery)) {
-            await api('sendMessage', {
-              chat_id: message.chatId,
+            const result = await api<{ message_id: number }>('sendMessage', {
+              ...replyTarget(message),
               text: chunk.text,
-              ...(message.threadId ? { message_thread_id: Number(message.threadId) } : {}),
-              reply_parameters: {
-                message_id: Number(message.replyData?.messageId),
-                allow_sending_without_reply: false,
-              },
             });
+            if (result?.message_id)
+              delivery?.receipt?.({
+                messageId: String(result.message_id),
+                chatId: message.chatId,
+                threadId: message.threadId,
+              });
           }
         },
       };

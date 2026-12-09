@@ -13,16 +13,7 @@ import {
 } from '@getpaseo/plugin/client/ui';
 import { channelFields } from '../shared/channel-fields.ts';
 import type { Channel, Credentials } from '../shared/channel.ts';
-import {
-  defaultFeishuReceiptEmoji,
-  defaultFeishuReceiptFeedback,
-  feishuReceiptEmojis,
-  type Catalog,
-  type Connection,
-  type Options,
-  type PublicConnection,
-  type Route,
-} from '../shared/model.ts';
+import type { Catalog, Connection, Options, PublicConnection, Route } from '../shared/model.ts';
 import {
   branchesRpc,
   catalogRpc,
@@ -33,6 +24,7 @@ import {
   saveRpc,
 } from '../shared/rpc.ts';
 import { ConnectionActions } from './connection-actions.tsx';
+import { FeedbackSettings } from './feedback.tsx';
 import { normalizeConnection, readCredentials } from './form.ts';
 import { SettingsError, useSettingsTranslation } from './i18n.ts';
 import { useResource } from './resources.ts';
@@ -227,12 +219,6 @@ function ConnectionEditor({
 }) {
   const { t, locale } = useSettingsTranslation();
   const [draft, setDraft] = useState<Connection>(initial);
-  const receiptMode = draft.receiptFeedback ?? defaultFeishuReceiptFeedback;
-  const receiptModes = [
-    { value: 'reaction', label: t('receiptReaction') },
-    { value: 'text', label: t('receiptText') },
-    { value: 'off', label: t('receiptOff') },
-  ] as const;
   const [credentials, setCredentials] = useState<Credentials>({});
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
@@ -334,34 +320,13 @@ function ConnectionEditor({
             value={draft.enabled}
             onValueChange={(enabled) => setDraft({ ...draft, enabled })}
           />
-          {draft.channel === 'feishu' && (
-            <>
-              <SettingsSelect
-                label={t('acknowledgement')}
-                value={receiptMode}
-                options={receiptModes}
-                onValueChange={(receiptFeedback) => setDraft({ ...draft, receiptFeedback })}
-              />
-              {receiptMode === 'reaction' && (
-                <SettingsSelect
-                  label={t('reactionEmoji')}
-                  hint={t('reactionPermission')}
-                  value={draft.receiptEmoji ?? defaultFeishuReceiptEmoji}
-                  options={feishuReceiptEmojis.map(({ value }) => ({ value, label: t(`emoji${value}`) }))}
-                  onValueChange={(receiptEmoji) => setDraft({ ...draft, receiptEmoji })}
-                />
-              )}
-              <SettingsSwitch
-                label={t('completionReaction')}
-                hint={t('completionReactionHint')}
-                value={draft.completionReaction ?? false}
-                onValueChange={(completionReaction) => setDraft({ ...draft, completionReaction })}
-              />
-            </>
-          )}
           {current && <Pairing bot={current} />}
         </SettingsCard>
       </ConnectionSection>
+      <FeedbackSettings
+        connection={draft}
+        onChange={(patch) => setDraft((previous) => ({ ...previous, ...patch }))}
+      />
       <SettingsSection title={t('botCredentials')}>
         <SettingsCard>
           {!!current?.lastUnconfirmed && (

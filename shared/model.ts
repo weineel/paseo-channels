@@ -26,19 +26,31 @@ export const group = z.object({
   route: route.optional(),
 });
 export const feishuReceiptEmojis = [
+  { value: 'Typing', label: '⌨️ 打字' },
   { value: 'OK', label: '👌 OK' },
-  { value: 'THUMBSUP', label: '👍 点赞' },
   { value: 'THINKING', label: '🤔 思考' },
 ] as const;
 export const defaultFeishuReceiptEmoji = feishuReceiptEmojis[0].value;
 export const defaultFeishuReceiptFeedback = 'reaction';
+export const defaultFeedbackSettings = {
+  progressEnabled: true,
+  answerPlacement: 'progress',
+  progressDetail: 'tools',
+  removeStartReceipt: true,
+  completionReaction: true,
+} as const;
 export const connection = z.object({
   id,
   channel,
   name: id,
   enabled: z.boolean(),
+  progressEnabled: z.boolean().optional(),
+  answerPlacement: z.enum(['progress', 'reply']).optional(),
+  progressDetail: z.enum(['stages', 'tools']).optional(),
+  cardTemplateId: id.optional(),
   receiptFeedback: z.enum(['reaction', 'text', 'off']).optional(),
   receiptEmoji: z.enum(feishuReceiptEmojis.map((emoji) => emoji.value)).optional(),
+  removeStartReceipt: z.boolean().optional(),
   completionReaction: z.boolean().optional(),
   route: route.optional(),
   groups: z.array(group),

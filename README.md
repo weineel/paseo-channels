@@ -44,11 +44,17 @@ paseo plugin ls paseo-channels --home "$channels_daemon_home"
 
 每条群规则可选白名单或黑名单。白名单默认只开放给所有者和名单中的成员。黑名单开放给名单以外的群成员，留空时全群都可通过 @ 调用。钉钉、Discord 和 Telegram 也使用同样的群规则。
 
-每条飞书连接都可在「处理提示」选择表情回应、文字回复或关闭提示。表情回应默认使用 👌，可改用 👍 或 🤔。可另行开启「完成后添加 DONE 表情」，最后一段答复确认送达后会在原请求上追加 DONE。表情回应使用应用权限 `im:message.reactions:write_only` 或 `im:message`。需补权限时，建议选择前者并发布应用版本。[飞书表情回应接口](https://open.feishu.cn/document/server-docs/im-v1/message-reaction/create.md)
+每条飞书连接都可在「处理提示」选择表情回应、文字回复或关闭提示。表情默认使用 `Typing`（打字），也可选择 👌 或 🤔。「完成后撤下开始回执」和「完成后添加 DONE 表情」默认开启，可分别关闭。成功回合的最终答复送达后，机器人在原请求上添加 DONE。表情回应使用应用权限 `im:message.reactions:write_only` 或 `im:message`。[飞书表情回应接口](https://open.feishu.cn/document/server-docs/im-v1/message-reaction/create.md)
 
 源码仓库提供 `./scripts/save-feishu-test-config.command`，用于联调前在**本机终端**暂存两个飞书测试应用的配置。App Secret 隐藏输入，文件保存在权限受限、Git 忽略的 `.local/` 目录。只在本机联调程序中使用这些文件。日常配置使用插件设置页。
 
 工作区按「机器人名 · 群名或私聊名」命名。要让飞书返回群名，应用可申请 `im:chat:read`。读取私聊用户姓名可使用 `contact:contact.base:readonly` 加姓名字段权限 `contact:user.base:readonly`，并将测试用户纳入通讯录可见范围。平台未提供可读名称时，插件使用会话 ID。[群信息权限](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/chat/get.md) · [用户姓名字段权限](https://open.feishu.cn/document/server-docs/contact-v3/user/get.md)
+
+## 配置执行进度
+
+在每条连接的「进度与答复」中，「更新进度消息」默认开启。每条请求轮到处理时都会发出进度消息，默认展示本轮阶段与工具名称，最终答案显示在进度消息中。可将详细程度改为「仅阶段」，也可选择另发最终答复。关闭进度后，机器人只发送最终答复和必要的审批提示，飞书原消息上的表情回执仍按连接设置生效。
+
+飞书和 Telegram 可点击进度标题查看详情。Discord 的「查看进度」按钮向点击者展示详情。钉钉可填写进度卡片模板 ID 来启用互动卡片，留空时发送文字进度和单独的最终答复。[钉钉卡片模板配置](docs/dingtalk-progress.md)
 
 ## 配置其他渠道
 

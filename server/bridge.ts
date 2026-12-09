@@ -1,10 +1,12 @@
 import { setTimeout, setInterval, clearInterval, clearTimeout } from 'node:timers';
-import { ActionError, ArchivedProjectWorkspaceError, RouteReviewError } from './errors.ts';
+import { ActionError, ArchivedProjectWorkspaceError, CanceledTurnError, ReactionRejectedError, RouteReviewError } from './errors.ts';
+import { RunProgress } from './progress.ts';
 import { credentialIdentity } from '../shared/channel-fields.ts';
 import type { Channel, ChannelAdapter, Credentials, ReplyStage, Transport } from '../shared/channel.ts';
 import {
   defaultFeishuReceiptEmoji,
   defaultFeishuReceiptFeedback,
+  defaultFeedbackSettings,
   type Connection,
   type PublicConnection,
   type Route,
@@ -113,6 +115,8 @@ export class Bridge {
       (remote) => {
         if (current()) this.store.identify(c.id, c.channel, remote);
       },
+      (chatId, sourceId, progressId) =>
+        current() ? this.store.progressDetails(c.id, chatId, sourceId, progressId) : undefined,
     );
     const entry: Live = { transport, status: 'connecting' };
     this.live.set(c.id, entry);
@@ -247,9 +251,59 @@ export class Bridge {
       }
     }
   }
+  private async finishReceipts(job: Job, transport: Transport) {
+    const settings = job.feedback;
+    if (settings?.channel !== 'feishu') return;
+    this.assertCurrent(job);
+    const done = settings.completionReaction ?? defaultFeedbackSettings.completionReaction;
+    const remove = settings.removeStartReceipt ?? defaultFeedbackSettings.removeStartReceipt;
+    const pending: Promise<void>[] = [];
+    if (
+      done && job.answerDelivered && !job.failed && !job.completionReaction &&
+      !job.completionRejected && transport.acknowledge
+    ) {
+      pending.push(transport.acknowledge(job.message, 'DONE', () => this.assertCurrent(job)).then(
+        (receipt) => {
+          job.completionReaction = { id: receipt.reactionId };
+          this.store.update(job);
+        },
+        (error) => {
+          if (!(error instanceof ReactionRejectedError)) throw error;
+          job.completionRejected = true;
+          this.store.update(job);
+        },
+      ));
+    }
+    if (remove && job.reaction?.id && !job.removedReaction && transport.removeReaction) {
+      pending.push(transport.removeReaction(job.message, job.reaction.id).then(() => {
+        job.removedReaction = true;
+        this.store.update(job);
+      }));
+    }
+    if (remove && job.receipts?.notice && !job.removedNotice && transport.removeNotice) {
+      pending.push(transport.removeNotice(job.message, job.receipts.notice).then(() => {
+        job.removedNotice = true;
+        this.store.update(job);
+      }));
+    }
+    const results = await Promise.allSettled(pending);
+    const failure = results.find((result) => result.status === 'rejected');
+    if (failure && !this.stopped) {
+      job.cleanupAttempts = (job.cleanupAttempts ?? 0) + 1;
+      this.store.update(job);
+      if (job.cleanupAttempts < 3) throw failure.reason;
+      console.warn('[paseo-channel] could not finalize all Feishu receipts');
+    }
+  }
   private async run(job: Job, agent: string, transport: Transport) {
-    const react = async (emoji: string) =>
-      transport.acknowledge?.(job.message, emoji, () => this.assertCurrent(job)).catch(() => undefined);
+    if (!job.feedback) {
+      job.feedback = this.store.receiptSettings(job.bot);
+      this.store.update(job);
+    }
+    const settings = job.feedback;
+    if (!settings) return;
+    const showProgress = settings.progressEnabled ?? defaultFeedbackSettings.progressEnabled;
+    const progress = new RunProgress(job, transport, this.store, settings, () => this.assertCurrent(job));
     const reply = async (text: string, stage: ReplyStage = 'answer') => {
       try {
         await transport.reply(job.message, text, {
@@ -274,18 +328,23 @@ export class Bridge {
       return true;
     };
     if (!job.notified && job.answer === undefined) {
-      const settings = this.store.receiptSettings(job.bot);
-      const feedback =
-        settings?.channel === 'feishu'
-          ? (settings.receiptFeedback ?? defaultFeishuReceiptFeedback)
-          : 'text';
-      if (feedback === 'reaction' && transport.acknowledge) {
-        const emoji = settings?.receiptEmoji ?? defaultFeishuReceiptEmoji;
-        const receipt = await react(emoji);
+      const feedback = settings.channel === 'feishu'
+        ? (settings.receiptFeedback ?? defaultFeishuReceiptFeedback) : 'off';
+      if (feedback === 'reaction' && !job.reaction && transport.acknowledge) {
+        const emoji = settings.receiptEmoji ?? defaultFeishuReceiptEmoji;
+        const receipt = await transport.acknowledge(job.message, emoji, () => this.assertCurrent(job))
+          .catch(() => undefined);
         if (!receipt && this.stopped) return;
         job.reaction = { emoji, id: receipt?.reactionId };
+        this.store.update(job);
       }
-      if (feedback === 'text') await reply('已收到，正在处理。', 'notice');
+      if (showProgress) {
+        const richMessage = await progress.start();
+        if (!richMessage || feedback === 'text') {
+          this.assertCurrent(job);
+          await reply('已收到。', 'notice');
+        }
+      }
       job.replyFailures = 0;
       job.sentChunks = 0;
       job.notified = true;
@@ -310,6 +369,9 @@ export class Bridge {
             job.turnId = turnId;
             this.store.update(job);
           },
+          onProgress: showProgress && job.progress?.receipt
+            ? (stage, tools) => progress.observe(stage, tools)
+            : undefined,
           assertCurrent: () => this.assertCurrent(job),
         });
       } catch (error) {
@@ -319,12 +381,14 @@ export class Bridge {
         }
         if (!(error instanceof ActionError)) throw error;
         job.failed = true;
+        job.canceled = error instanceof CanceledTurnError;
         needsRouteReview = error instanceof RouteReviewError;
         result = { text: error.publicMessage, turnId: error.turnId };
       }
       if (this.stopped || !this.store.current(job)) return;
       job.turnId = result.turnId ?? job.turnId;
       if (result.permission) {
+        await progress.observe('等待批准');
         if (!job.permission && (job.permissionRetryAt ?? 0) <= Date.now()) {
           const sent = await reply('这项操作需要批准，请在 Paseo 中处理。', 'permission').catch(
             (error) => {
@@ -360,17 +424,16 @@ export class Bridge {
         if (!this.store.saveRouteFailure(job)) return;
       } else this.store.update(job);
     }
-    const confirmed = await reply(job.answer || '本轮已完成。');
-    if (this.stopped) return;
-    if (confirmed && !job.failed && !job.completionReaction && transport.acknowledge) {
-      const settings = this.store.receiptSettings(job.bot);
-      if (settings?.channel === 'feishu' && settings.completionReaction) {
-        const receipt = await react('DONE');
-        if (!receipt && this.stopped) return;
-        job.completionReaction = { id: receipt?.reactionId };
-        this.store.update(job);
-      }
+    const answer = job.answer || '本轮已完成。';
+    if (job.answerDelivered === undefined) {
+      job.answerDelivered = (await progress.finish(answer)) || (await reply(answer));
+      this.store.update(job);
     }
+    if (this.stopped || !this.store.current(job)) return;
+    const confirmed = job.answerDelivered;
+    await this.finishReceipts(job, transport);
+    if (this.stopped) return;
+    await progress.closeAfterReply();
     this.store.finish(job, confirmed ? 'delivered' : 'unconfirmed');
     this.waiting.delete(job.seq);
   }

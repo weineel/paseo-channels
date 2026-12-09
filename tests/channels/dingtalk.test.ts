@@ -26,6 +26,61 @@ class StreamSocket extends EventTarget {
   }
 }
 
+test('钉钉用已发布模板投放群聊和私聊进度，按实例更新三个变量并验证投放结果', async (t) => {
+  const sends: { path: string; method: string; body: Record<string, unknown> }[] = [];
+  let refuseDelivery = false;
+  let tooLarge = false;
+  const transport = dingtalkAdapter(async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    const body = JSON.parse(String(init?.body));
+    sends.push({ path, body, method: init!.method! });
+    if (path.endsWith('/accessToken')) return Response.json({ accessToken: 'test', expireIn: 7200 });
+    assert.equal(new Headers(init!.headers).get('x-acs-dingtalk-access-token'), 'test');
+    if (path.endsWith('/createAndDeliver')) {
+      return Response.json({ success: true, result: {
+        outTrackId: body.outTrackId, deliverResults: [{ success: !refuseDelivery }],
+      } });
+    }
+    return tooLarge ? new Response(null, { status: 413 }) : Response.json({ success: true, result: true });
+  }).create({ clientId: 'A', clientSecret: 'test' }, async () => {}, () => {});
+  t.after(() => transport.stop());
+  const view = { title: '执行中', details: 'read · 执行中' };
+  const msg: Incoming = {
+    kind: 'group', chatId: 'origin', id: 'message', senderId: 'staff', mentioned: true, text: '查资料',
+    replyData: { robotCode: 'robot', staffId: 'staff' },
+  };
+  assert.equal(await transport.startProgress!(msg, view), undefined);
+  assert.equal(sends.length, 0);
+  const group = await transport.startProgress!(msg, view, 'card-template');
+  assert.equal(group?.chatId, 'origin');
+  assert.equal(group?.parentId, 'message');
+  const create = sends.at(-1)!;
+  assert.equal(group!.messageId, create.body.outTrackId);
+  assert.equal(create.body.cardTemplateId, 'card-template');
+  assert.equal(create.path, '/v1.0/card/instances/createAndDeliver');
+  assert.equal(create.method, 'POST');
+  assert.equal(create.body.openSpaceId, 'dtv1.card//IM_GROUP.origin');
+  assert.deepEqual(create.body.imGroupOpenDeliverModel, { robotCode: 'robot' });
+  assert.deepEqual(create.body.cardData, { cardParamMap: { ...view, answer: '' } });
+  const final = { title: '已完成', details: 'read · 已完成', answer: '最终答复' };
+  assert.equal(await transport.updateProgress!(msg, group!, final), true);
+  assert.deepEqual(sends.at(-1), {
+    method: 'PUT', path: '/v1.0/card/instances', body: {
+      outTrackId: group!.messageId,
+      cardData: { cardParamMap: final },
+      cardUpdateOptions: { updateCardDataByKey: true },
+    },
+  });
+  tooLarge = true;
+  assert.equal(await transport.updateProgress!(msg, group!, final), false);
+  await transport.startProgress!({ ...msg, kind: 'dm', chatId: 'personal' }, view, 'card-template');
+  assert.equal(sends.at(-1)!.body.openSpaceId, 'dtv1.card//IM_ROBOT.staff');
+  assert.deepEqual(sends.at(-1)!.body.imRobotOpenDeliverModel, { spaceType: 'IM_ROBOT' });
+  assert.notEqual(sends.at(-1)!.body.outTrackId, group!.messageId);
+  refuseDelivery = true;
+  await assert.rejects(transport.startProgress!(msg, view, 'unpublished'), /未确认进度卡片送达/);
+});
+
 test('DingTalk Stream admits the targeted robot callback, ACKs after admission, and uses robot REST when webhook expired', async () => {
   const events: Incoming[] = [];
   const socket = new StreamSocket();

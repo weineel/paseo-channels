@@ -9,6 +9,9 @@ export class ActionError extends Error {
   }
 }
 
+export class CanceledTurnError extends ActionError {}
 export class RouteReviewError extends ActionError {}
 
 export class ArchivedProjectWorkspaceError extends Error {}
+
+export class ReactionRejectedError extends Error {}

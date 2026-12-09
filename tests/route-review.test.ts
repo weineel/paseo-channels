@@ -16,7 +16,7 @@ const route = {
 } as const;
 const groups = ['a', 'b'].map((chatId) => ({ chatId, members: ['member'], separateThreads: false, route }));
 const bot: Connection = {
-  id: 'bot', name: 'test', channel: 'feishu', enabled: true, groups, dmOverrides: [], route,
+  id: 'bot', name: 'test', channel: 'feishu', enabled: true, progressEnabled: false, groups, dmOverrides: [], route,
 };
 const message: Incoming = {
   kind: 'group', id: 'test', chatId: 'a', senderId: 'member', mentioned: true, text: 'request',

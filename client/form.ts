@@ -48,10 +48,15 @@ export function normalizeConnection(value: Connection): Connection {
     channel: value.channel,
     name: value.name.trim(),
     enabled: value.enabled,
+    progressEnabled: value.progressEnabled,
+    answerPlacement: value.answerPlacement,
+    progressDetail: value.progressDetail,
+    ...(value.channel === 'dingtalk' && { cardTemplateId: value.cardTemplateId?.trim() || undefined }),
     ...(value.channel === 'feishu'
       ? {
           receiptFeedback: value.receiptFeedback,
           receiptEmoji: value.receiptEmoji,
+          removeStartReceipt: value.removeStartReceipt,
           completionReaction: value.completionReaction,
         }
       : {}),

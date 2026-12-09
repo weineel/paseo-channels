@@ -115,7 +115,7 @@ test('重启恢复已派发回合和已确认分块，已删除的回信目标�
     'first:DONE',
     'partial:two chunks',
     'partial:DONE',
-    'last:已收到，正在处理。',
+    'last:已收到。',
     'last:新的回合',
     'last:DONE',
   ]);

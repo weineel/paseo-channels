@@ -1,6 +1,6 @@
 import { clearTimeout, setTimeout } from 'node:timers';
-import type { ChannelAdapter, Incoming } from '../../shared/channel.ts';
-import { credential, textChunks } from './common.ts';
+import type { ChannelAdapter, Incoming, ProgressView } from '../../shared/channel.ts';
+import { credential, digest, textChunks } from './common.ts';
 
 const base = 'https://api.dingtalk.com/v1.0';
 const topic = '/v1.0/im/bot/messages/get';
@@ -26,9 +26,17 @@ interface StreamFrame {
   headers: { topic: string; messageId: string };
   data: string;
 }
+interface CardDelivery {
+  success?: boolean;
+  result?: { outTrackId?: string; deliverResults?: { success?: boolean }[] };
+}
 interface Socket extends EventTarget {
   send(data: string): void;
   close(): void;
+}
+
+function cardData(view: ProgressView) {
+  return { cardParamMap: { title: view.title, details: view.details, answer: view.answer ?? '' } };
 }
 
 // Stream callbacks carry a scoped session credential in this URL. Other reply
@@ -97,9 +105,14 @@ export function dingtalkAdapter(
       let backoff = 1000;
       let access: { token: string; expiry: number } | undefined;
 
-      async function request<T>(url: string, data: object, token?: string): Promise<T> {
+      async function request<T>(
+        url: string,
+        data: object,
+        token?: string,
+        method: 'POST' | 'PUT' = 'POST',
+      ): Promise<T> {
         const response = await fetcher(url, {
-          method: 'POST',
+          method,
           headers: {
             'content-type': 'application/json',
             ...(token ? { 'x-acs-dingtalk-access-token': token } : {}),
@@ -108,7 +121,7 @@ export function dingtalkAdapter(
           signal: AbortSignal.any([abort.signal, AbortSignal.timeout(15000)]),
           redirect: 'error',
         });
-        if (!response.ok) throw new Error('钉钉 API 请求失败');
+        if (!response.ok) throw Object.assign(new Error('钉钉 API 请求失败'), { status: response.status });
         return (await response.json()) as T;
       }
       function reconnect() {
@@ -241,6 +254,57 @@ export function dingtalkAdapter(
           abort.abort();
           clearTimeout(retry);
           socket?.close();
+        },
+        async startProgress(message, view, cardTemplateId) {
+          if (!cardTemplateId?.trim()) return;
+          const group = message.kind === 'group';
+          const recipient = group ? message.chatId : message.replyData?.staffId;
+          if (!recipient) return;
+          const outTrackId = 'paseo-' + digest(JSON.stringify([clientId, message.chatId, message.id]));
+          const destination = group
+            ? { imGroupOpenDeliverModel: { robotCode: message.replyData?.robotCode || clientId } }
+            : { imRobotOpenDeliverModel: { spaceType: 'IM_ROBOT' } };
+          const response = await request<CardDelivery>(
+            base + '/card/instances/createAndDeliver',
+            {
+              cardTemplateId: cardTemplateId.trim(),
+              outTrackId,
+              cardData: cardData(view),
+              callbackType: 'STREAM',
+              imGroupOpenSpaceModel: { supportForward: false },
+              imRobotOpenSpaceModel: { supportForward: false },
+              openSpaceId: `dtv1.card//${group ? 'IM_GROUP' : 'IM_ROBOT'}.${recipient}`,
+              ...destination,
+            },
+            await robotToken(),
+          );
+          if (
+            response.success !== true ||
+            response.result?.outTrackId !== outTrackId ||
+            !response.result.deliverResults?.some((delivery) => delivery.success === true)
+          ) {
+            throw new Error('钉钉未确认进度卡片送达');
+          }
+          return { messageId: outTrackId, parentId: message.id, chatId: message.chatId };
+        },
+        async updateProgress(message, receipt, view) {
+          if (receipt.chatId !== message.chatId || receipt.parentId !== message.id) return false;
+          try {
+            const updated = await request<{ success: boolean; result: boolean }>(
+              base + '/card/instances',
+              {
+                outTrackId: receipt.messageId,
+                cardData: cardData(view),
+                cardUpdateOptions: { updateCardDataByKey: true },
+              },
+              await robotToken(),
+              'PUT',
+            );
+            return updated.success === true && updated.result === true;
+          } catch (error) {
+            if ((error as { status?: number }).status === 413) return false;
+            throw error;
+          }
         },
         async reply(message, text, delivery) {
           try {

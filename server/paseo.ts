@@ -1,4 +1,4 @@
-import { ActionError, ArchivedProjectWorkspaceError, RouteReviewError } from './errors.ts';
+import { ActionError, ArchivedProjectWorkspaceError, CanceledTurnError, RouteReviewError } from './errors.ts';
 import { execFile, type ExecException } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
@@ -27,6 +27,7 @@ export interface RunOptions {
   turnId?: string;
   projectWorkspaceId?: string;
   onTurnKnown?(turnId: string): void;
+  onProgress?(stage: '执行中' | '等待批准' | undefined, tools: string): Promise<void>;
   assertCurrent?(): void;
   beforeSubmit?(): void;
 }
@@ -201,6 +202,29 @@ async function agentConfig(
   };
 }
 
+const toolKinds = {
+  shell: '执行命令', read: '读取文件', edit: '编辑文件', write: '写入文件', search: '搜索',
+  fetch: '获取网页', worktree_setup: '准备工作区', sub_agent: '调用子智能体', plan: '更新计划',
+  plain_text: undefined, unknown: undefined,
+};
+const toolStates = { running: '执行中', completed: '已完成', failed: '失败', canceled: '已取消' };
+
+function summarizeTools(turn: Page['entries']): string {
+  const calls = new Map<string, string>();
+  for (const { item } of turn) {
+    if (item.type !== 'tool_call' || !item.callId || !Object.hasOwn(toolStates, item.status)) continue;
+    // Provider display names can include a shell command, a file path, or prose.
+    // Use the public tool category or a short, identifier-only tool name.
+    const kind = item.detail?.type;
+    const category = kind && Object.hasOwn(toolKinds, kind) ? toolKinds[kind] : undefined;
+    const name = category ?? (/^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/.test(item.name) ? item.name : '工具');
+    calls.set(item.callId, `${name} · ${toolStates[item.status]}`);
+  }
+  const rows = [...calls.values()].slice(-12);
+  if (calls.size > rows.length) rows.unshift(`另有 ${calls.size - rows.length} 个较早的工具调用`);
+  return rows.join('\n');
+}
+
 // Projection can split a turn across pages. Include the whole oldest turn and
 // fail closed if a provider cannot establish which inbound message owns it.
 async function readTurn(
@@ -259,6 +283,7 @@ async function readTurn(
         seen: true,
         turnId: source.turnId,
         unresolvedError,
+        tools: summarizeTools(turn),
         latestTurn:
           accumulated.findLast((e) => e.turnId || e.item.type === 'user_message')?.turnId ===
           source.turnId,
@@ -276,6 +301,7 @@ export class PaseoHost {
   readonly #home: string;
   readonly #api?: PaseoApi;
   readonly #inspectWorkspaceRecovery?: InspectWorkspaceRecovery;
+  readonly #wasCanceled?: (agentId: string, turnId: string) => boolean;
   readonly #clients = new Set<ReturnType<typeof createHostClient>>();
   readonly #stop = new AbortController();
 
@@ -283,10 +309,15 @@ export class PaseoHost {
     home = process.env.PASEO_HOME ?? join(homedir(), '.paseo'),
     api,
     inspectWorkspaceRecovery,
-  }: { home?: string; api?: PaseoApi; inspectWorkspaceRecovery?: InspectWorkspaceRecovery } = {}) {
+    wasCanceled,
+  }: {
+    home?: string; api?: PaseoApi; inspectWorkspaceRecovery?: InspectWorkspaceRecovery;
+    wasCanceled?: (agentId: string, turnId: string) => boolean;
+  } = {}) {
     this.#home = home;
     this.#api = api;
     this.#inspectWorkspaceRecovery = inspectWorkspaceRecovery;
+    this.#wasCanceled = wasCanceled;
   }
 
   async close() {
@@ -512,66 +543,88 @@ export class PaseoHost {
   ): Promise<{ text: string; turnId: string; permission?: boolean }> {
     return this.#withApi(async (api, inspect) => {
       const agent = api.agents.ref(agentId);
-      let knownTurnId = options.turnId;
-      let observation =
-        recovering || knownTurnId
-          ? await readTurn(agent, messageId, text, true, knownTurnId)
-          : undefined;
-      if (!observation?.seen) {
-        // Admission is durable in the host. Identical queued/completed sends
-        // coalesce by key; a pending receipt of unknown outcome refuses replay.
-        if (!recovering && !knownTurnId && options.projectWorkspaceId) {
-          requireWorkspace(await findProjectWorkspace(api.workspaces.ref(options.projectWorkspaceId), inspect));
+      // The canonical timeline contains tool outcomes, but not the terminal turn_canceled event.
+      // Subscribe before sending so even a turn canceled before its first poll is observable.
+      const canceledTurns = new Set<string>();
+      const subscription = agent.timeline?.subscribe?.(({ agentId: source, event }) => {
+        if (source === agentId && event.type === 'turn_canceled' && event.turnId) {
+          canceledTurns.add(event.turnId);
         }
-        this.#stop.signal.throwIfAborted();
-        options.assertCurrent?.();
-        options.beforeSubmit?.();
-        await agent.send(text, { messageId, activeTurnBehavior: 'queue' });
-      }
-      let unsettledAt: number | undefined;
-      while (!this.#stop.signal.aborted) {
-        observation ??= await readTurn(agent, messageId, text, recovering || !!knownTurnId, knownTurnId);
-        const { snapshot, turnId } = observation;
-        if (turnId && !knownTurnId) {
-          options.onTurnKnown?.(turnId);
-          knownTurnId = turnId;
+      });
+      try {
+        await subscription?.ready;
+        let knownTurnId = options.turnId;
+        let observation =
+          recovering || knownTurnId
+            ? await readTurn(agent, messageId, text, true, knownTurnId)
+            : undefined;
+        if (!observation?.seen) {
+          // Admission is durable in the host. Identical queued/completed sends
+          // coalesce by key; a pending receipt of unknown outcome refuses replay.
+          if (!recovering && !knownTurnId && options.projectWorkspaceId) {
+            requireWorkspace(await findProjectWorkspace(api.workspaces.ref(options.projectWorkspaceId), inspect));
+          }
+          this.#stop.signal.throwIfAborted();
+          options.assertCurrent?.();
+          options.beforeSubmit?.();
+          await agent.send(text, { messageId, activeTurnBehavior: 'queue' });
         }
-        if (snapshot?.archivedAt)
-          throw new RouteReviewError('聊天已归档，请重新选择消息去向。', knownTurnId);
-        const activeId = snapshot?.activeTurn?.turnId;
-        const running =
-          snapshot?.status === 'running' || snapshot?.status === 'initializing' || Boolean(activeId);
-        const otherTurn = Boolean(activeId && turnId && activeId !== turnId);
-        const pendingApproval = Boolean(snapshot?.pendingPermissions?.length);
-        if (turnId && activeId === turnId && pendingApproval) return { ...permissionReply, turnId };
+        let unsettledAt: number | undefined;
+        while (!this.#stop.signal.aborted) {
+          observation ??= await readTurn(agent, messageId, text, recovering || !!knownTurnId, knownTurnId);
+          const { snapshot, turnId } = observation;
+          if (turnId && !knownTurnId) {
+            options.onTurnKnown?.(turnId);
+            knownTurnId = turnId;
+          }
+          if (snapshot?.archivedAt)
+            throw new RouteReviewError('聊天已归档，请重新选择消息去向。', knownTurnId);
+          const activeId = snapshot?.activeTurn?.turnId;
+          const running =
+            snapshot?.status === 'running' || snapshot?.status === 'initializing' || Boolean(activeId);
+          const otherTurn = Boolean(activeId && turnId && activeId !== turnId);
+          const pendingApproval = Boolean(snapshot?.pendingPermissions?.length);
+          if (turnId) {
+            const ownActive = activeId === turnId;
+            const waiting = ownActive && pendingApproval;
+            const canceled = () => canceledTurns.has(turnId) || this.#wasCanceled?.(agentId, turnId);
+            let stage: '执行中' | '等待批准' | undefined;
+            if (ownActive && !canceled()) stage = waiting ? '等待批准' : '执行中';
+            await options.onProgress?.(stage, observation.tools ?? '');
+            if (canceled()) throw new CanceledTurnError('本轮已取消。', turnId);
+            if (waiting) return { ...permissionReply, turnId };
+          }
 
-        if (turnId && snapshot && (!running || otherTurn)) {
-          if (observation.latestTurn && !otherTurn && snapshot.status === 'error') {
-            throw new ActionError('Paseo 回合失败，请在 Paseo 查看详情。', turnId);
-          }
-          if (observation.unresolvedError) {
-            throw new ActionError('原回合出现异常，未能确认最终答复，请在 Paseo 核对。', turnId);
-          }
-          if (observation.text) return { text: observation.text, turnId };
-        }
-        // Queue acknowledgment, provider user row, turn ID and final text can
-        // arrive in separate snapshots. Give quiet timelines time to settle.
-        if (!running && !pendingApproval) {
-          unsettledAt ??= Date.now();
-          if (Date.now() - unsettledAt > 10_000) {
-            const queue = await agent.queue.list();
-            if (!queue.items.some((item) => item.id === messageId)) {
-              throw new ActionError('未找到可确认归属的最终答复，请在 Paseo 查看该聊天。', knownTurnId);
+          if (turnId && snapshot && (!running || otherTurn)) {
+            if (observation.latestTurn && !otherTurn && snapshot.status === 'error') {
+              throw new ActionError('Paseo 回合失败，请在 Paseo 查看详情。', turnId);
             }
-            unsettledAt = Date.now();
+            if (observation.unresolvedError) {
+              throw new ActionError('原回合出现异常，未能确认最终答复，请在 Paseo 核对。', turnId);
+            }
+            if (observation.text) return { text: observation.text, turnId };
           }
-        } else {
-          unsettledAt = undefined;
+          // Queue acknowledgment, provider user row, turn ID and final text can
+          // arrive in separate snapshots. Give quiet timelines time to settle.
+          if (!running && !pendingApproval) {
+            unsettledAt ??= Date.now();
+            if (Date.now() - unsettledAt > 10_000) {
+              const queue = await agent.queue.list();
+              if (!queue.items.some((item) => item.id === messageId)) {
+                throw new ActionError('未找到可确认归属的最终答复，请在 Paseo 查看该聊天。', knownTurnId);
+              }
+              unsettledAt = Date.now();
+            }
+          } else {
+            unsettledAt = undefined;
+          }
+          await delay(800, undefined, { signal: this.#stop.signal });
+          observation = undefined;
         }
-        await delay(800, undefined, { signal: this.#stop.signal });
-        observation = undefined;
+        throw new Error('Paseo 连接已关闭。');
+      } finally {
+        await subscription?.release();
       }
-      throw new Error('Paseo 连接已关闭。');
     });
   }
 }

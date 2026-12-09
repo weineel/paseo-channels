@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { PaseoHost } from '../server/paseo.ts';
-import { ActionError, ArchivedProjectWorkspaceError, RouteReviewError } from '../server/errors.ts';
+import { ActionError, ArchivedProjectWorkspaceError, CanceledTurnError, RouteReviewError } from '../server/errors.ts';
 import type { Route } from '../shared/model.ts';
 
 test('回复一个已完成的 IM 消息时只取该回合的最终答复', async () => {
@@ -76,13 +76,87 @@ test('宿主合并外部消息时不把混合答复送给某个群', async () =>
     ],
   };
   const api = { agents: { ref: () => ({ timeline: { refetch: async () => page } }) } };
+  let updates = 0;
   await assert.rejects(
-    new PaseoHost({ api: api as never }).run('agent', 'im-1', '请求 A', true),
+    new PaseoHost({ api: api as never }).run('agent', 'im-1', '请求 A', true, {
+      onProgress: async () => { updates++; },
+    }),
     /归属|合并/,
   );
+  assert.equal(updates, 0);
 });
 
-test('用户项先入时间线、稍后获得回合标识时等待最终归属', async () => {
+test('工具进度按本轮调用 ID 归并，最终快照更新状态，只显示工具名称或分类', async () => {
+  let reads = 0;
+  function tool(turnId: string, callId: string, name: string, type: string, status: string) {
+    return { turnId, item: { type: 'tool_call', callId, name, status,
+      detail: { type, label: '私有标签', input: '私有参数', output: '私有结果' }, error: '私有错误' } };
+  }
+  const timeline = {
+    refetch: async () => {
+      const done = ++reads > 1;
+      return {
+        agent: done ? { status: 'idle' } : { status: 'running', activeTurn: { turnId: 'owned' } },
+        entries: [
+          { turnId: 'owned', item: { type: 'user_message', clientMessageId: 'm', text: '请求' } },
+          { turnId: 'owned', item: { type: 'reasoning', text: '模型推理' } },
+          tool('foreign', 'a', 'SecretOtherTool', 'unknown', 'running'),
+          tool('owned', 'a', 'cat /private/path', 'read', 'running'),
+          tool('owned', 'b', 'my_lookup', 'unknown', 'canceled'),
+          tool('owned', 'c', '/private/path', 'plain_text', 'failed'),
+          ...(done ? [
+            tool('owned', 'a', 'cat /private/path', 'read', 'completed'),
+            { turnId: 'owned', item: { type: 'assistant_message', text: '最终答案' } },
+          ] : []),
+        ],
+      };
+    },
+  };
+  const host = new PaseoHost({ api: { agents: { ref: () => ({ timeline }) } } as never });
+  const progress: unknown[] = [];
+  const result = await host.run('agent', 'm', '请求', true, {
+    onProgress: async (...args) => { progress.push(args); },
+  });
+  assert.deepEqual(result, { text: '最终答案', turnId: 'owned' });
+  assert.deepEqual(progress, [
+    ['执行中', '读取文件 · 执行中\nmy_lookup · 已取消\n工具 · 失败'],
+    [undefined, '读取文件 · 已完成\nmy_lookup · 已取消\n工具 · 失败'],
+  ]);
+});
+
+test('仅匹配 agent 和回合的实时或持久取消标记可以终止请求，取消优先于残留助手文本', async () => {
+  for (const canceledBy of ['live', 'stored', 'foreign']) {
+    let released = false;
+    const timeline = {
+      subscribe(listener: (value: object) => void) {
+        const source = canceledBy === 'live' ? 'agent' : 'foreign-agent';
+        listener({ agentId: source, event: { type: 'turn_canceled', turnId: 'owned' } });
+        listener({ agentId: 'agent', event: { type: 'turn_canceled', turnId: 'foreign' } });
+        return { ready: Promise.resolve(), release: async () => { released = true; } };
+      },
+      refetch: async () => ({
+        agent: { status: 'idle' },
+        entries: [
+          { turnId: 'owned', item: { type: 'user_message', clientMessageId: 'm', text: '请求' } },
+          { turnId: 'owned', item: { type: 'assistant_message', text: '助手文本' } },
+        ],
+      }),
+    };
+    const host = new PaseoHost({
+      api: { agents: { ref: () => ({ timeline }) } } as never,
+      wasCanceled: (agent, turn) => canceledBy === 'stored' && agent === 'agent' && turn === 'owned',
+    });
+    const result = host.run('agent', 'm', '请求', true);
+    if (canceledBy === 'foreign') {
+      assert.deepEqual(await result, { text: '助手文本', turnId: 'owned' });
+    } else {
+      await assert.rejects(result, (error) => error instanceof CanceledTurnError && error.turnId === 'owned');
+    }
+    assert.equal(released, true);
+  }
+});
+
+test('宿主仍运行其他回合时等待归属；本轮快速完成时只同步终态', async () => {
   let reads = 0;
   let sends = 0;
   const api = {
@@ -97,7 +171,7 @@ test('用户项先入时间线、稍后获得回合标识时等待最终归属',
             const done = reads > 1;
             return {
               hasOlder: false,
-              agent: { status: done ? 'idle' : 'running' },
+              agent: done ? { status: 'idle' } : { status: 'running', activeTurn: { turnId: 'other' } },
               entries: [
                 {
                   turnId: done ? 't' : undefined,
@@ -112,8 +186,12 @@ test('用户项先入时间线、稍后获得回合标识时等待最终归属',
     },
   };
   const host = new PaseoHost({ api: api as never });
-  assert.deepEqual(await host.run('a', 'm', 'ping', true), { text: 'pong', turnId: 't' });
+  const progress: unknown[] = [];
+  assert.deepEqual(await host.run('a', 'm', 'ping', true, {
+    onProgress: async (...args) => { progress.push([reads, ...args]); },
+  }), { text: 'pong', turnId: 't' });
   assert.equal(sends, 0);
+  assert.deepEqual(progress, [[2, undefined, '']]);
 });
 
 test('归档绑定给出用户可见的重选去向提示，网络异常保持为可重试故障', async () => {
@@ -280,9 +358,14 @@ test('当前 IM 回合等待审批时给出 Paseo 提示，审批结束后继续
     },
   };
   const host = new PaseoHost({ api: api as never });
-  assert.ok((await host.run('a', 'm', '继续', true)).permission);
+  const stages: (string | undefined)[] = [];
+  const run = () => host.run('a', 'm', '继续', true, {
+    onProgress: async (stage) => { stages.push(stage); },
+  });
+  assert.ok((await run()).permission);
   approved = true;
-  assert.deepEqual(await host.run('a', 'm', '继续', true), { text: '完成', turnId: 'owned' });
+  assert.deepEqual(await run(), { text: '完成', turnId: 'owned' });
+  assert.deepEqual(stages, ['等待批准', undefined]);
 });
 
 test('已保存回合在时间线中缺失或发生归属冲突时，保留原回合并停止重发', async () => {

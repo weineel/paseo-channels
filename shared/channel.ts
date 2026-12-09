@@ -19,6 +19,16 @@ export interface ReplyReceipt {
   chatId?: string;
   threadId?: string;
 }
+export interface ProgressView {
+  title: string;
+  details: string;
+  answer?: string;
+}
+export type LookupProgress = (
+  chatId: string,
+  sourceMessageId: string,
+  progressMessageId: string,
+) => string | undefined;
 export interface Delivery {
   sent: number;
   stage?: ReplyStage;
@@ -36,6 +46,11 @@ export interface Transport {
     emoji: string,
     assertCurrent?: () => void,
   ): Promise<{ reactionId: string }>;
+  removeReaction?(message: Incoming, reactionId: string): Promise<void>;
+  removeNotice?(message: Incoming, receipt: ReplyReceipt): Promise<void>;
+  typing?(message: Incoming): Promise<void>;
+  startProgress?(message: Incoming, view: ProgressView, cardTemplateId?: string): Promise<ReplyReceipt | undefined>;
+  updateProgress?(message: Incoming, receipt: ReplyReceipt, view: ProgressView): Promise<boolean>;
   reply(message: Incoming, text: string, delivery?: Delivery): Promise<void>;
 }
 export interface ChannelAdapter {
@@ -45,5 +60,6 @@ export interface ChannelAdapter {
     receive: (message: Incoming) => Promise<void>,
     status: (state: 'connecting' | 'online' | 'error') => void,
     identified?: (id: string) => void,
+    lookupProgress?: LookupProgress,
   ): Transport;
 }

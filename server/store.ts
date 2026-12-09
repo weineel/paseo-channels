@@ -6,6 +6,7 @@ import { ActionError } from './errors.ts';
 import { channelFields, credentialIdentity } from '../shared/channel-fields.ts';
 import { connection, type Connection, type PublicConnection, type Route } from '../shared/model.ts';
 import type { Credentials, Incoming, ReplyReceipt, ReplyStage } from '../shared/channel.ts';
+import { progressView, type JobProgress } from './progress.ts';
 
 export interface BoundAgent {
   workspaceId: string;
@@ -38,6 +39,14 @@ export interface Job {
   startedAt?: number;
   answeredAt?: number;
   failed?: boolean;
+  canceled?: boolean;
+  progress?: JobProgress;
+  answerDelivered?: boolean;
+  cleanupAttempts?: number;
+  completionRejected?: boolean;
+  removedReaction?: boolean;
+  removedNotice?: boolean;
+  feedback?: ReturnType<Store['receiptSettings']>;
 }
 type BotRow = {
   spec: string;
@@ -114,6 +123,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS jobs (${jobColumns});
       CREATE TABLE IF NOT EXISTS reply_issues (bot TEXT PRIMARY KEY REFERENCES bots ON DELETE CASCADE, last_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS deliveries (seq INTEGER PRIMARY KEY REFERENCES jobs ON DELETE CASCADE,summary TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS canceled_turns (seq INTEGER REFERENCES jobs ON DELETE CASCADE,
+        turn_id TEXT NOT NULL, PRIMARY KEY(seq,turn_id));
     `);
     this.migrateJobSequences();
   }
@@ -186,11 +197,39 @@ export class Store {
   receiptSettings(id: string) {
     const row = this.row(id);
     if (row) {
-      const { channel, receiptFeedback, receiptEmoji, completionReaction } = connection.parse(
+      const { channel, receiptFeedback, receiptEmoji, completionReaction, removeStartReceipt,
+        progressEnabled, answerPlacement, progressDetail, cardTemplateId } = connection.parse(
         JSON.parse(row.spec),
       );
-      return { channel, receiptFeedback, receiptEmoji, completionReaction };
+      return { channel, receiptFeedback, receiptEmoji, completionReaction, removeStartReceipt,
+        progressEnabled, answerPlacement, progressDetail, cardTemplateId };
     }
+  }
+  progressDetails(bot: string, chatId: string, sourceId: string, progressId: string) {
+    const row = this.db.prepare(`SELECT jobs.data, deliveries.summary FROM jobs
+      LEFT JOIN deliveries ON jobs.seq=deliveries.seq WHERE jobs.bot=? AND jobs.receipt=?`)
+      .get(bot, JSON.stringify([chatId, sourceId]));
+    if (!row) return;
+    if (typeof row.data === 'string') {
+      const job = JSON.parse(row.data) as Job;
+      if (job.progress?.receipt?.messageId === progressId) return progressView(job.progress).details;
+    } else if (typeof row.summary === 'string') {
+      const summary = JSON.parse(row.summary);
+      if (summary.progress?.messageId === progressId) return summary.progress.details as string;
+    }
+  }
+  recordCanceled(agentId: string, turnId: string) {
+    // Keep the terminal event separate from the active writer's JSON snapshot.
+    // A short turn can end between host admission and the first timeline poll.
+    this.db.prepare(`INSERT OR IGNORE INTO canceled_turns(seq, turn_id) SELECT seq, ? FROM jobs
+      WHERE json_extract(data,'$.target.agentId')=? AND
+      (json_extract(data,'$.turnId')=? OR (json_extract(data,'$.turnId') IS NULL AND json_extract(data,'$.started')=1))`)
+      .run(turnId, agentId, turnId);
+  }
+  wasCanceled(agentId: string, turnId: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM canceled_turns JOIN jobs USING(seq)
+      WHERE turn_id=? AND json_extract(data,'$.target.agentId')=? AND json_extract(data,'$.turnId')=?`)
+      .get(turnId, agentId, turnId);
   }
   save(
     input: Connection,
@@ -513,6 +552,7 @@ export class Store {
       const completed = this.db
         .prepare('UPDATE jobs SET data=NULL WHERE seq=? AND data IS NOT NULL')
         .run(job.seq);
+      this.db.prepare('DELETE FROM canceled_turns WHERE seq=?').run(job.seq);
       if (!completed.changes || !outcome) return;
       if (outcome === 'unconfirmed') this.recordIssue(job.bot);
       else if (!job.failed) {
@@ -525,6 +565,9 @@ export class Store {
         receipts: job.receipts,
         reaction: job.reaction,
         completionReaction: job.completionReaction,
+        progress: job.feedback?.channel === 'discord' && job.progress?.receipt
+          ? { messageId: job.progress.receipt.messageId, details: progressView(job.progress).details }
+          : undefined,
         replyTo: {
           chatId: job.message.chatId,
           messageId: job.message.id,

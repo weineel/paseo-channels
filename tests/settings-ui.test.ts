@@ -61,7 +61,7 @@ test('settings use the host language and keep the draft when it changes', async 
     await page.getByRole('button', { name: 'New connection', exact: true }).click();
     await page.getByLabel('Connection name').fill('Engineering assistant');
     await expect(page.getByRole('option', { name: 'Feishu', exact: true })).toHaveCount(1);
-    await expect(page.getByLabel('Acknowledgement reaction')).toHaveValue('OK');
+    await expect(page.getByLabel('Acknowledgement reaction')).toHaveValue('Typing');
     await expect(page.getByLabel('Message destination', { exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Save connection', exact: true }).click();
     await expect(page.getByText('Enter App ID.', { exact: true })).toBeVisible();
@@ -86,9 +86,9 @@ test('settings saves credentials write-only, validates provider options and rout
     const field = (name: string) => page.getByLabel(name, { exact: true });
     await button('新建连接').click();
     await expect(field('处理提示')).toHaveValue('reaction');
-    await expect(field('回应表情')).toHaveValue('OK');
-    await expect(field('完成后添加 DONE 表情')).not.toBeChecked();
-    await field('回应表情').selectOption('THUMBSUP');
+    await expect(field('回应表情')).toHaveValue('Typing');
+    await expect(field('完成后添加 DONE 表情')).toBeChecked();
+    await field('回应表情').selectOption('OK');
     await field('连接名称').fill('飞书测试');
     await field('App ID').fill('test_id');
     await expect(field('App Secret')).toHaveAttribute('type', 'password');
@@ -106,7 +106,7 @@ test('settings saves credentials write-only, validates provider options and rout
     await button('保存连接').click();
     await button('编辑').click();
     await expect(field('App Secret')).toHaveValue('');
-    await expect(field('回应表情')).toHaveValue('THUMBSUP');
+    await expect(field('回应表情')).toHaveValue('OK');
     await expect(field('基准分支')).toHaveValue('main');
     await expect(field('思考强度')).toHaveValue('high');
     await button('生成配对码').click();
@@ -256,11 +256,14 @@ test('legacy Feishu connections persist independent receipt and completion setti
     const field = (name: string) => page.getByLabel(name, { exact: true });
     await button('编辑').click();
     await expect(field('处理提示')).toHaveValue('reaction');
-    await expect(field('回应表情')).toHaveValue('OK');
+    await expect(field('回应表情')).toHaveValue('Typing');
     const completion = field('完成后添加 DONE 表情');
     await expect(completion).toBeVisible();
-    await expect(completion).not.toBeChecked();
-    await completion.check();
+    await expect(completion).toBeChecked();
+    await expect(field('回应表情').getByRole('option')).toHaveText(['⌨️ 打字', '👌 OK', '🤔 思考']);
+    const cleanup = field('完成后撤下开始回执');
+    await expect(cleanup).toBeChecked();
+    await cleanup.uncheck();
     for (const mode of ['text', 'off', 'reaction']) {
       await field('处理提示').selectOption(mode);
       if (mode === 'reaction') {
@@ -272,6 +275,8 @@ test('legacy Feishu connections persist independent receipt and completion setti
       await button('编辑').click();
       await expect(field('处理提示')).toHaveValue(mode);
       await expect(completion).toBeChecked();
+      if (mode === 'off') await expect(cleanup).toHaveCount(0);
+      else await expect(cleanup).not.toBeChecked();
     }
     await expect(field('回应表情')).toHaveValue('THINKING');
     await completion.uncheck();
@@ -286,7 +291,82 @@ test('legacy Feishu connections persist independent receipt and completion setti
       await expect(field('处理提示')).toHaveCount(0);
       await expect(field('回应表情')).toHaveCount(0);
       await expect(completion).toHaveCount(0);
+      await expect(field('更新进度消息')).toBeChecked();
+      await expect(field('最终答复位置')).toHaveValue('progress');
+      await expect(field('进度详细程度')).toHaveValue('tools');
+      await expect(field('进度卡片模板 ID')).toHaveCount(channel === 'dingtalk' ? 1 : 0);
     }
+    assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('飞书关闭进度时暂停文字提示，保留已选偏好并允许改用表情', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'legacy-feishu');
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const progress = page.getByLabel('更新进度消息', { exact: true });
+    const receipt = page.getByLabel('处理提示', { exact: true });
+    const text = receipt.getByRole('option', { name: '发送文字提示', exact: true });
+    const paused = receipt.getByRole('option', { name: '文字提示已暂停（需开启「更新进度消息」）', exact: true });
+
+    await button('编辑').click();
+    await receipt.selectOption('text');
+    await progress.uncheck();
+    await expect(text).toHaveCount(0);
+    await expect(paused).toHaveCount(1);
+    await expect(receipt).toHaveValue('text');
+    await button('保存连接').click();
+    await button('编辑').click();
+    await expect(paused).toHaveCount(1);
+    await progress.check();
+    await expect(receipt).toHaveValue('text');
+    await expect(text).toHaveCount(1);
+
+    await progress.uncheck();
+    await receipt.selectOption('reaction');
+    await expect(page.getByLabel('回应表情', { exact: true })).toBeVisible();
+    await expect(text).toHaveCount(0);
+    await expect(paused).toHaveCount(0);
+    await progress.check();
+    await expect(receipt).toHaveValue('reaction');
+  } finally {
+    await browser.close();
+  }
+});
+
+test('进度设置按连接回读，关闭后隐藏从属项并保留钉钉模板与详情偏好', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser);
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const field = (name: string) => page.getByLabel(name, { exact: true });
+    await button('新建连接').click();
+    await field('渠道').selectOption('dingtalk');
+    await field('连接名称').fill('钉钉模板测试');
+    await field('启用连接').uncheck();
+    await field('进度卡片模板 ID').fill(' card-example ');
+    await field('最终答复位置').selectOption('reply');
+    await field('进度详细程度').selectOption('stages');
+    await field('更新进度消息').uncheck();
+    for (const label of ['最终答复位置', '进度详细程度', '进度卡片模板 ID']) {
+      await expect(field(label)).toHaveCount(0);
+    }
+    await button('保存连接').click();
+    await button('编辑').click();
+    await expect(field('更新进度消息')).not.toBeChecked();
+    await expect(field('最终答复位置')).toHaveCount(0);
+    await field('更新进度消息').check();
+    await expect(field('最终答复位置')).toHaveValue('reply');
+    await expect(field('进度详细程度')).toHaveValue('stages');
+    await expect(field('进度卡片模板 ID')).toHaveValue('card-example');
+    await field('进度卡片模板 ID').fill('');
+    await button('保存连接').click();
+    await button('编辑').click();
+    await expect(field('更新进度消息')).toBeChecked();
+    await expect(field('进度卡片模板 ID')).toHaveValue('');
     assert.deepEqual(await page.pageErrors(), []);
   } finally {
     await browser.close();

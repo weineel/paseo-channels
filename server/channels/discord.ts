@@ -1,7 +1,9 @@
 import { loadSdk } from './sdk.ts';
-import type { Client } from 'discord.js';
+import type { Client, InteractionReplyOptions } from 'discord.js';
 import type { ChannelAdapter, Incoming } from '../../shared/channel.ts';
 import { credential, replyBatch, replyKey, textChunks } from './common.ts';
+
+const progressButtonPrefix = 'paseo:progress:';
 
 interface MessageCreate {
   id: string;
@@ -60,7 +62,7 @@ export const discord: ChannelAdapter = {
     }
     throw new Error('Discord 机器人身份验证失败');
   },
-  create(credentials, receive, status, identified) {
+  create(credentials, receive, status, identified, lookupProgress) {
     const token = credential(credentials, 'token');
     let client: Client | undefined;
     let stopped = false;
@@ -69,7 +71,7 @@ export const discord: ChannelAdapter = {
       async start() {
         status('connecting');
         try {
-          const { Client, GatewayIntentBits, Events } =
+          const { Client, GatewayIntentBits, Events, MessageFlags } =
             loadSdk<typeof import('discord.js')>('discord.js');
           if (stopped) return;
           const gateway = new Client({
@@ -107,6 +109,30 @@ export const discord: ChannelAdapter = {
           gateway.on(Events.ShardError, () => {
             if (!stopped) status('error');
           });
+          gateway.on(Events.InteractionCreate, async (interaction) => {
+            if (
+              stopped ||
+              !interaction.isButton() ||
+              !interaction.customId.startsWith(progressButtonPrefix)
+            )
+              return;
+            const sourceId = interaction.customId.slice(progressButtonPrefix.length);
+            if (!botId || interaction.message.author.id !== botId) return;
+            try {
+              const details = lookupProgress?.(interaction.channelId, sourceId, interaction.message.id);
+              for (const chunk of textChunks(details || '此请求的进度记录已不可用。', 2000)) {
+                const response = {
+                  content: chunk.text,
+                  flags: MessageFlags.Ephemeral,
+                  allowedMentions: { parse: [] },
+                } satisfies InteractionReplyOptions;
+                if (chunk.index === 0) await interaction.reply(response);
+                else await interaction.followUp(response);
+              }
+            } catch {
+              // An expired interaction is local to its click and has no bearing on the gateway session.
+            }
+          });
           gateway.on(Events.Raw, (packet) => {
             if (stopped) return;
             if (packet.t === 'READY') {
@@ -133,6 +159,39 @@ export const discord: ChannelAdapter = {
       async stop() {
         stopped = true;
         await client?.destroy();
+      },
+      async typing(message) {
+        if (!client || stopped) return;
+        await client.rest.post(`/channels/${message.chatId}/typing`);
+      },
+      async startProgress(message, view) {
+        if (!client || stopped) throw new Error('Discord 连接已停止');
+        const result = (await client.rest.post(`/channels/${message.chatId}/messages`, {
+          body: {
+            ...discordReply(message, view.title, 'progress', 0),
+            components: [
+              {
+                type: 1,
+                components: [
+                  { type: 2, style: 2, custom_id: progressButtonPrefix + message.id, label: '查看进度' },
+                ],
+              },
+            ],
+          },
+        })) as { id?: string };
+        if (!result.id) throw new Error('Discord 未返回进度消息 ID');
+        return { messageId: result.id, chatId: message.chatId, parentId: message.id };
+      },
+      async updateProgress(message, receipt, view) {
+        if (!client || stopped) throw new Error('Discord 连接已停止');
+        if (receipt.chatId !== message.chatId || receipt.parentId !== message.id) return false;
+        const content = view.answer === undefined ? view.title : `${view.title}\n\n${view.answer}`;
+        if (content.length > 2000) return false;
+        const result = (await client.rest.patch(
+          `/channels/${message.chatId}/messages/${receipt.messageId}`,
+          { body: { content, allowed_mentions: { parse: [], replied_user: false } } },
+        )) as { id?: string };
+        return result.id === receipt.messageId;
       },
       async reply(message, text, delivery) {
         if (!client || stopped) throw new Error('Discord 连接已停止');

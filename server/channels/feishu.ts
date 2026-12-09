@@ -1,6 +1,7 @@
+import { ReactionRejectedError } from '../errors.ts';
 import { loadSdk } from './sdk.ts';
 import type { Client, WSClient } from '@larksuiteoapi/node-sdk';
-import type { ChannelAdapter, Incoming } from '../../shared/channel.ts';
+import type { ChannelAdapter, Incoming, ProgressView } from '../../shared/channel.ts';
 import { credential, replyBatch, replyKey, textChunks } from './common.ts';
 
 interface FeishuEvent {
@@ -13,6 +14,23 @@ interface FeishuEvent {
     content: string;
     thread_id?: string;
     mentions?: { key: string; name: string; id: { open_id?: string } }[];
+  };
+}
+
+interface FeishuReplyReceipt {
+  message_id?: string;
+  parent_id?: string;
+  chat_id?: string;
+  thread_id?: string;
+}
+
+function replyReceipt(data?: FeishuReplyReceipt) {
+  if (!data?.message_id) return;
+  return {
+    messageId: data.message_id,
+    parentId: data.parent_id,
+    chatId: data.chat_id,
+    threadId: data.thread_id,
   };
 }
 
@@ -52,16 +70,41 @@ export function feishuMessage({ sender, message }: FeishuEvent, ownId: string): 
   };
 }
 
-export function feishuReply(message: Incoming, text: string, batch: string, index: number) {
+function replyPayload(message: Incoming, msgType: string, content: string, batch: string, index: number) {
   return {
     path: { message_id: message.id },
     data: {
       uuid: replyKey(message.id, batch, index),
-      msg_type: 'text',
-      content: JSON.stringify({ text }),
+      msg_type: msgType,
+      content,
       ...(message.threadId ? { reply_in_thread: true } : {}),
     },
   };
+}
+
+export function feishuReply(message: Incoming, text: string, batch: string, index: number) {
+  return replyPayload(message, 'text', JSON.stringify({ text }), batch, index);
+}
+
+function progressCard(view: ProgressView) {
+  const paragraph = (content: string) => ({ tag: 'div', text: { tag: 'plain_text', content } });
+  const panel = {
+    tag: 'collapsible_panel',
+    element_id: 'progress',
+    expanded: false,
+    header: {
+      title: { tag: 'plain_text', content: view.title },
+      icon: { tag: 'standard_icon', token: 'right-small-ccm_outlined', size: '16px 16px' },
+      icon_position: 'follow_text',
+      icon_expanded_angle: 90,
+    },
+    elements: [paragraph(view.details || view.title)],
+  };
+  return JSON.stringify({
+    schema: '2.0',
+    config: { update_multi: true },
+    body: { elements: view.answer ? [paragraph(view.answer), panel] : [panel] },
+  });
 }
 
 // SDK errors include the raw HTTP request. Report only adapter-owned status.
@@ -105,6 +148,29 @@ export const feishu: ChannelAdapter = {
     let client: Client | undefined;
     let socket: WSClient | undefined;
     let stopped = false;
+    async function messageRequest<T = unknown>(
+      method: 'POST' | 'PATCH' | 'DELETE',
+      path: string,
+      data?: object,
+    ) {
+      if (!client || stopped) throw new Error('飞书连接已停止');
+      try {
+        const result = await client.request<{ code: number; data?: T }>({
+          method,
+          url: '/open-apis/im/v1/messages/' + path,
+          data,
+          timeout: 4000,
+        });
+        if (result.code !== 0) throw Object.assign(new Error(), { code: result.code });
+        return result.data;
+      } catch (error) {
+        const failure = error as { code?: number; response?: { data?: { code?: number } } };
+        const code = failure?.response?.data?.code ?? failure?.code;
+        // A persisted receipt may already be absent after an interrupted cleanup.
+        if (method === 'DELETE' && (code === 230110 || code === 231003 || code === 231011)) return;
+        throw new Error('飞书消息操作失败，请检查应用权限和消息状态');
+      }
+    }
     return {
       async start() {
         status('connecting');
@@ -213,8 +279,45 @@ export const feishu: ChannelAdapter = {
           return { reactionId };
         } catch (error) {
           logFailure('reaction', error);
-          throw new Error('飞书表情回应失败，请检查表情权限和原消息状态');
+          const details = error as { code?: number; response?: { status?: number; data?: { code?: number } } } | null;
+          const code = details?.response?.data?.code ?? details?.code;
+          const status = details?.response?.status;
+          const message = '飞书表情回应失败，请检查表情权限和原消息状态';
+          if (status === 403 || status === 404 || [99991672, 230110, 231002, 231003, 231008].includes(code ?? 0))
+            throw new ReactionRejectedError(message);
+          throw new Error(message);
         }
+      },
+      async removeReaction(message, reactionId) {
+        await messageRequest(
+          'DELETE',
+          encodeURIComponent(message.id) + '/reactions/' + encodeURIComponent(reactionId),
+        );
+      },
+      async removeNotice(message, receipt) {
+        if (receipt.messageId === message.id || (receipt.chatId && receipt.chatId !== message.chatId))
+          throw new Error('飞书开始回执与原消息不匹配');
+        await messageRequest('DELETE', encodeURIComponent(receipt.messageId));
+      },
+      async startProgress(message, view) {
+        const content = progressCard(view);
+        if (Buffer.byteLength(content) > 30 * 1024) return undefined;
+        const { data } = replyPayload(message, 'interactive', content, 'progress', 0);
+        const result = await messageRequest<FeishuReplyReceipt>(
+          'POST',
+          encodeURIComponent(message.id) + '/reply',
+          data,
+        );
+        const receipt = replyReceipt(result);
+        if (!receipt) throw new Error('飞书未返回进度消息标识');
+        return receipt;
+      },
+      async updateProgress(message, receipt, view) {
+        if (receipt.chatId && receipt.chatId !== message.chatId) return false;
+        const content = progressCard(view);
+        if (Buffer.byteLength(content) > 30 * 1024) return false;
+        await messageRequest('PATCH', encodeURIComponent(receipt.messageId), { content });
+        return true;
       },
       async reply(message, text, delivery) {
         if (!client || stopped) throw new Error('飞书连接已停止');
@@ -225,14 +328,8 @@ export const feishu: ChannelAdapter = {
               feishuReply(message, chunk.text, batch, chunk.index),
             );
             if (response.code !== 0) throw new Error('飞书拒绝回复');
-            const receipt = response.data;
-            if (receipt?.message_id)
-              delivery?.receipt?.({
-                messageId: receipt.message_id,
-                parentId: receipt.parent_id,
-                chatId: receipt.chat_id,
-                threadId: receipt.thread_id,
-              });
+            const receipt = replyReceipt(response.data);
+            if (receipt) delivery?.receipt?.(receipt);
           }
         } catch {
           throw new Error('飞书回复失败，请检查发消息权限和原消息状态');

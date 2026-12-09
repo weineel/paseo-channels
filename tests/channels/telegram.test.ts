@@ -5,6 +5,84 @@ import assert from 'node:assert/strict';
 import { telegramAdapter } from '../../server/channels/telegram.ts';
 import type { Incoming } from '../../shared/channel.ts';
 
+test('Telegram 在原话题显示输入状态和可折叠的进度，原位更新后可重试最终答复', async (t) => {
+  const calls: { method: string; body: Record<string, unknown> }[] = [];
+  let unchanged = false;
+  const adapter = telegramAdapter(async (url, init) => {
+    const method = String(url).split('/').at(-1)!;
+    calls.push({ method, body: JSON.parse(String(init?.body)) });
+    if (unchanged)
+      return Response.json(
+        {
+          ok: false,
+          description: 'Bad Request: message is not modified: specified new message content is the same',
+        },
+        { status: 400 },
+      );
+    return Response.json({ ok: true, result: method === 'sendChatAction' ? true : { message_id: 21 } });
+  });
+  const transport = adapter.create(
+    { token: 'fixture' },
+    async () => {},
+    () => {},
+  );
+  t.after(() => transport.stop());
+  const msg: Incoming = {
+    kind: 'group',
+    chatId: '-100',
+    threadId: '7',
+    id: '-100:19',
+    replyData: { messageId: '19' },
+    senderId: 'u',
+    text: 'question',
+    mentioned: true,
+  };
+  await transport.typing!(msg);
+  assert.deepEqual(calls[0], {
+    method: 'sendChatAction',
+    body: { chat_id: '-100', message_thread_id: 7, action: 'typing' },
+  });
+  const view = { title: '执行中', details: '读取 · 运行中' };
+  const receipt = await transport.startProgress!(msg, view);
+  assert.deepEqual(receipt, { messageId: '21', chatId: '-100', threadId: '7' });
+  const panel = {
+    type: 'details',
+    summary: '执行中',
+    blocks: [{ type: 'paragraph', text: view.details }],
+  };
+  assert.deepEqual(calls[1], {
+    method: 'sendRichMessage',
+    body: {
+      chat_id: '-100',
+      message_thread_id: 7,
+      reply_parameters: { message_id: 19, allow_sending_without_reply: false },
+      rich_message: { blocks: [panel] },
+    },
+  });
+  const final = { title: '已完成', details: '读取 · 已完成', answer: '<b>raw</b>\n完成' };
+  assert.equal(await transport.updateProgress!(msg, receipt!, final), true);
+  assert.deepEqual(calls[2], {
+    method: 'editMessageText',
+    body: {
+      chat_id: '-100',
+      message_id: 21,
+      rich_message: {
+        blocks: [
+          { type: 'paragraph', text: final.answer },
+          { type: 'details', summary: final.title, blocks: [{ type: 'paragraph', text: final.details }] },
+        ],
+      },
+    },
+  });
+  unchanged = true;
+  assert.equal(await transport.updateProgress!(msg, receipt!, final), true);
+  assert.equal(
+    await transport.updateProgress!(msg, receipt!, { ...final, answer: '🙂'.repeat(32768) }),
+    false,
+  );
+  assert.equal(calls.length, 4);
+});
+
 test('Telegram confirms a polled update after admission, routes forum replies and cancels outstanding poll', async () => {
   const calls: { api: string; data: Record<string, unknown> }[] = [];
   const events: Incoming[] = [];
@@ -200,6 +278,7 @@ test('Telegram resumes polling after a network failure, accepts a private messag
 
 test('Telegram isolates two getUpdates streams in one forum and replies with each bot in the original topic', async (t) => {
   const answers: string[] = [];
+  const targets = new Map<string, { threadId: number; source: number }>();
   const polls = new Map<string, number>();
   const messages = [
     {
@@ -234,11 +313,22 @@ test('Telegram isolates two getUpdates streams in one forum and replies with eac
           ? { id: 10, is_bot: true, username: 'first_bot' }
           : { id: 20, is_bot: true, username: 'other_bot' },
       );
-    if (method === 'sendMessage') {
+    if (method === 'sendChatAction') return ok(true);
+    if (method === 'sendRichMessage') {
       assert.equal(body.chat_id, '-100');
-      if (body.text.startsWith('agent-'))
-        answers.push([token, body.message_thread_id, body.reply_parameters.message_id, body.text].join(' '));
-      return ok({ message_id: 99 });
+      const source = body.reply_parameters.message_id;
+      const progressId = 100 + source;
+      targets.set(token + '/' + progressId, { threadId: body.message_thread_id, source });
+      return ok({ message_id: progressId });
+    }
+    if (method === 'editMessageText') {
+      assert.equal(body.chat_id, '-100');
+      const target = targets.get(token + '/' + body.message_id);
+      assert.ok(target);
+      const block = body.rich_message.blocks[0];
+      if (block.type === 'paragraph')
+        answers.push([token, target.threadId, target.source, block.text].join(' '));
+      return ok({ message_id: body.message_id });
     }
     assert.equal(method, 'getUpdates');
     if (body.offset === 0) {
