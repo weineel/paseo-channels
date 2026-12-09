@@ -118,6 +118,6 @@ PASEO_CHANNEL_TEST_CLI="$(command -v paseo)" node --experimental-transform-types
 
 隔离 Paseo 0.20.2 daemon 验证了工作区归档、按项目创建并复用新的工作区和 agent，以及显式选定的工作区归档后提示重选。路由回归验证了并发与重启复用、按最新配置重试、原群原话题回信、首条回复的单次提示，以及归档前已派发消息的原回合归属。[宿主集成测试](../../tests/paseo-host.integration.test.ts) · [路由回归测试](../../tests/route-review.test.ts)
 
-类型检查通过。全量测试启用隔离 daemon，73 项中 72 项通过。设置页「编辑时隐藏插件详情」用例在实现前的 `517ce13` 和本次改动中均因「详情」仍可见而失败。[设置页用例](../../tests/settings-ui.test.ts)
+类型检查通过。全量测试启用隔离 daemon，73 项全部通过。设置页回归验证新建和编辑连接时均显示「详情／来源」，滚到底时操作栏排在详情之后。[设置页用例](../../tests/settings-ui.test.ts)
 
 Paseo 的工作区状态查询与消息提交是两次请求。插件在提交前复核归档状态，提交结果不明确时沿用原任务标识和回合归属。

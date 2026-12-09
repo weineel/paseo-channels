@@ -148,7 +148,7 @@ test('settings saves credentials write-only, validates provider options and rout
   }
 });
 
-test('editing a connection hides host details and keeps the back arrow and pinned bottom actions', async () => {
+test('connection editors keep host details above the pinned bottom actions', async () => {
   const browser = await chromium.launch();
   try {
     const page = await openSettings(browser, 'legacy-feishu', 'zh-CN', { hostDetails: true });
@@ -160,12 +160,21 @@ test('editing a connection hides host details and keeps the back arrow and pinne
     const arrowIcon = page.locator('[data-host-icon="ArrowLeft"]');
     const headerBack = button('返回连接列表').filter({ has: arrowIcon });
     const connectionList = page.getByRole('region', { name: '机器人连接' });
-    const details = page.getByLabel('插件详情');
+    const details = page.getByRole('region', { name: '插件详情' });
+    async function expectDetailsAboveActions() {
+      await scrollBody.evaluate((body) => body.scrollTo({ top: body.scrollHeight, behavior: 'instant' }));
+      await expect(details.getByText('来源')).toBeInViewport();
+      await expect(actions).toBeInViewport({ ratio: 1 });
+      const detailsAtEnd = await details.boundingBox();
+      const barAtEnd = await actions.boundingBox();
+      assert.ok(detailsAtEnd && barAtEnd);
+      expect(barAtEnd.y).toBeGreaterThanOrEqual(detailsAtEnd.y + detailsAtEnd.height);
+    }
     await expect(details.getByText('来源')).toBeVisible();
     await button('编辑').click();
     const title = page.getByRole('heading', { name: '已有的飞书机器人', exact: true });
     await expect(title).toBeVisible();
-    await expect(details).toBeHidden();
+    await expect(details).toBeVisible();
     await expect(headerBack).toHaveText('');
     const titleBox = await title.boundingBox();
     const arrowBox = await headerBack.boundingBox();
@@ -213,9 +222,7 @@ test('editing a connection hides host details and keeps the back arrow and pinne
     expect(scrolledBar.y).toBeCloseTo(bar.y, 0);
     await expect(actions.getByRole('button', { name: '保存连接' })).toBeInViewport();
 
-    await scrollBody.evaluate((body) => body.scrollTo({ top: body.scrollHeight, behavior: 'instant' }));
-    await expect(details).toBeHidden();
-    await expect(actions).toBeInViewport({ ratio: 1 });
+    await expectDetailsAboveActions();
 
     await button('移除').click();
     await expect(actions.getByRole('button')).toHaveText(['取消移除', '确认移除']);
@@ -231,12 +238,7 @@ test('editing a connection hides host details and keeps the back arrow and pinne
     await expect(button('移除')).toHaveCount(0);
     await expect(button('保存连接')).toBeInViewport();
     await expect(page.getByRole('heading', { name: '新建机器人连接' })).toBeVisible();
-    await scrollBody.evaluate((body) => body.scrollTo({ top: body.scrollHeight, behavior: 'instant' }));
-    await expect(details.getByText('来源')).toBeInViewport();
-    const detailsAtEnd = await details.boundingBox();
-    const barAtEnd = await actions.boundingBox();
-    assert.ok(detailsAtEnd && barAtEnd);
-    expect(barAtEnd.y).toBeGreaterThanOrEqual(detailsAtEnd.y + detailsAtEnd.height);
+    await expectDetailsAboveActions();
     await headerBack.click();
     await expect(connectionList).toBeVisible();
     assert.deepEqual(await page.pageErrors(), []);
