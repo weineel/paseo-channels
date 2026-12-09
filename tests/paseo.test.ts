@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rmdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { PaseoHost } from '../server/paseo.ts';
-import { ActionError, RouteReviewError } from '../server/errors.ts';
+import { ActionError, ArchivedProjectWorkspaceError, RouteReviewError } from '../server/errors.ts';
 import type { Route } from '../shared/model.ts';
 
 test('回复一个已完成的 IM 消息时只取该回合的最终答复', async () => {
@@ -148,6 +151,86 @@ test('归档绑定给出用户可见的重选去向提示，网络异常保持�
   );
 });
 
+test('项目模式可重新绑定宿主确认已归档的工作区', async () => {
+  const route = {
+    kind: 'project',
+    projectId: 'p',
+    launch: { kind: 'profile', profileId: 'profile' },
+  } as const;
+  const previous = { workspaceId: 'original', agentId: 'a' };
+  const options = {
+    api: {
+      agents: { ref: () => ({ refresh: async () => ({ agent: { archivedAt: 'archived' } }) }) },
+      workspaces: { ref: (id: string) => ({ id, refresh: async () => null }) },
+    } as never,
+    inspectWorkspaceRecovery: async (workspaceId: string) => ({
+      kind: 'recoverable' as const,
+      workspaceId,
+      workspaceName: '旧区',
+      action: 'unarchive',
+      branch: null,
+    }),
+  };
+  const host = new PaseoHost(options);
+  await assert.rejects(host.resolve(route, '工作区', 'key', previous), ArchivedProjectWorkspaceError);
+});
+
+test('项目模式分别处理归档进行中、宿主掉线、工作区已删除和仅 agent 已归档', async () => {
+  const route = {
+    kind: 'project',
+    projectId: 'p',
+    launch: { kind: 'profile', profileId: 'profile' },
+  } as const;
+  const previous = { workspaceId: 'original', agentId: 'a' };
+  const open = { workspaceDirectory: '/tmp' };
+  const offline = new Error('temporary disconnect');
+  const status = [
+    { name: '正在归档', workspace: { ...open, archivingAt: 'pending' } },
+    { name: '宿主掉线', workspace: null, offline },
+    { name: '工作区已删除', workspace: null, review: true },
+    { name: '仅 agent 已归档', workspace: open, review: true },
+  ];
+  for (const fixture of status) {
+    const host = new PaseoHost({
+      api: {
+        agents: { ref: () => ({ refresh: async () => ({ agent: { archivedAt: 'archived' } }) }) },
+        workspaces: { ref: (id: string) => ({ id, refresh: async () => fixture.workspace }) },
+      } as never,
+      inspectWorkspaceRecovery: async (workspaceId) => {
+        if (fixture.offline) throw fixture.offline;
+        return { kind: 'unavailable', workspaceId, reason: 'workspace_not_found', message: '已删除' };
+      },
+    });
+    await assert.rejects(host.resolve(route, '工作区', 'key', previous), (error: unknown) => {
+      if (fixture.offline) return error === offline;
+      if (fixture.review) return error instanceof RouteReviewError;
+      return error instanceof Error && !(error instanceof ActionError || error instanceof ArchivedProjectWorkspaceError);
+    }, fixture.name);
+  }
+});
+
+test('宿主创建了项目工作区但尚未保存绑定时，归档后仍可换新绑定', async () => {
+  const route = {
+    kind: 'project',
+    projectId: 'p',
+    launch: { kind: 'profile', profileId: 'profile' },
+  } as const;
+  const host = new PaseoHost({
+    api: {
+      agents: { ref: () => ({ refresh: async () => null }) },
+      workspaces: { ref: (id: string) => ({ id, refresh: async () => null }) },
+      projects: { list: async () => ({ projects: [] }) },
+    } as never,
+    inspectWorkspaceRecovery: async (workspaceId) => ({
+      kind: 'unavailable',
+      workspaceId,
+      reason: 'workspace_directory_missing',
+      message: '原目录已移除',
+    }),
+  });
+  await assert.rejects(host.resolve(route, '工作区', 'key'), ArchivedProjectWorkspaceError);
+});
+
 test('归档 agent 的恢复时间线已清空时，提示所有者重选并停止重发，无论是否曾保存回合号', async () => {
   let sends = 0;
   const api = {
@@ -292,6 +375,34 @@ test('核对恢复历史期间关闭宿主，或派发授权已失效时，不�
   assert.equal(sends, 0);
 });
 
+test('工作区在绑定后归档时，尚未派发的消息不提交给旧 agent', async () => {
+  let sent = false;
+  let submitted = false;
+  const host = new PaseoHost({
+    api: {
+      agents: { ref: () => ({ send: async () => {
+        sent = true;
+        throw new Error('意外提交');
+      } }) },
+      workspaces: { ref: (id: string) => ({ id, refresh: async () => null }) },
+    } as never,
+    inspectWorkspaceRecovery: async (workspaceId) => ({
+      kind: 'recoverable',
+      workspaceId,
+      workspaceName: '旧区',
+      action: 'unarchive',
+      branch: null,
+    }),
+  });
+  const options = {
+    projectWorkspaceId: '旧区',
+    beforeSubmit: () => { submitted = true; },
+  };
+  await assert.rejects(host.run('a', 'm', '请求', false, options), ArchivedProjectWorkspaceError);
+  assert.equal(submitted, false);
+  assert.equal(sent, false);
+});
+
 test('工作区与 agent 创建前都校验连接是否仍允许派发', async () => {
   const route: Route = {
     kind: 'project',
@@ -331,4 +442,41 @@ test('工作区与 agent 创建前都校验连接是否仍允许派发', async (
     );
     assert.deepEqual(created, stopAt === 'workspace' ? [] : ['workspace']);
   }
+});
+
+test('项目工作区无法创建时，失效目录或 Agent profile 会提示检查设置', async () => {
+  const route = {
+    kind: 'project',
+    projectId: 'p',
+    launch: { kind: 'profile', profileId: 'missing-profile' },
+  } as const;
+  for (const [projectRootPath, reason] of [
+    [new URL('./paseo.test.ts/missing', import.meta.url).pathname, '项目目录'],
+    ['/tmp', 'Agent profile'],
+  ]) {
+    const host = new PaseoHost({
+      api: {
+        agents: { ref: () => ({ refresh: async () => undefined }) },
+        workspaces: { ref: () => ({ refresh: async () => null }) },
+        projects: { list: async () => ({ projects: [{ projectId: 'p', projectRootPath }] }) },
+        config: { get: async () => ({ config: { agentProfiles: [] } }) },
+      } as never,
+    });
+    await assert.rejects(host.resolve(route, '工作区', 'key'), (error: unknown) =>
+      error instanceof RouteReviewError && error.publicMessage.includes(reason),
+    );
+  }
+});
+
+test('已注册 Git 项目的仓库丢失时，基准分支读取提示检查设置', async (t) => {
+  const projectRootPath = await mkdtemp(join(tmpdir(), 'paseo-channel-missing-git-'));
+  t.after(() => rmdir(projectRootPath));
+  const host = new PaseoHost({
+    api: {
+      projects: { list: async () => ({ projects: [{ projectId: 'p', projectKind: 'git', projectRootPath }] }) },
+    } as never,
+  });
+  await assert.rejects(host.branches('p'), (error: unknown) =>
+    error instanceof RouteReviewError && error.publicMessage.includes('Git 仓库'),
+  );
 });

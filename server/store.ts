@@ -110,6 +110,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS discoveries (bot TEXT REFERENCES bots ON DELETE CASCADE,chat TEXT,sender TEXT,name TEXT,seen INTEGER,PRIMARY KEY(bot,chat,sender));
       CREATE TABLE IF NOT EXISTS bindings (bot TEXT REFERENCES bots ON DELETE CASCADE,scope TEXT,destination TEXT,key TEXT UNIQUE,target TEXT,shared INTEGER,PRIMARY KEY(bot,scope));
       CREATE TABLE IF NOT EXISTS route_issues (binding_key TEXT PRIMARY KEY REFERENCES bindings(key) ON DELETE CASCADE);
+      CREATE TABLE IF NOT EXISTS rebuild_notices (binding_key TEXT PRIMARY KEY REFERENCES bindings(key) ON DELETE CASCADE);
       CREATE TABLE IF NOT EXISTS jobs (${jobColumns});
       CREATE TABLE IF NOT EXISTS reply_issues (bot TEXT PRIMARY KEY REFERENCES bots ON DELETE CASCADE, last_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS deliveries (seq INTEGER PRIMARY KEY REFERENCES jobs ON DELETE CASCADE,summary TEXT NOT NULL);
@@ -250,8 +251,10 @@ export class Store {
   }
   private releaseChangedBindings(config: Connection, previous: Connection) {
     const rows = this.db
-      .prepare(`SELECT scope,destination,binding_key AS flagged
-        FROM bindings LEFT JOIN route_issues ON binding_key=key WHERE bot=?`)
+      .prepare(`SELECT scope,destination,route_issues.binding_key AS flagged,
+          target IS NULL AND rebuild_notices.binding_key IS NOT NULL AS rebuilding
+        FROM bindings LEFT JOIN route_issues ON route_issues.binding_key=key
+        LEFT JOIN rebuild_notices ON rebuild_notices.binding_key=key WHERE bot=?`)
       .all(config.id);
     for (const row of rows) {
       const [kind, who, thread] = JSON.parse(String(row.scope));
@@ -259,7 +262,8 @@ export class Store {
       const { route } = next;
       const old = row.flagged ? scopeRoute(previous, kind, who) : undefined;
       const corrected =
-        old && (next.override !== old.override || JSON.stringify(route) !== JSON.stringify(old.route));
+        old && !row.rebuilding &&
+        (next.override !== old.override || JSON.stringify(route) !== JSON.stringify(old.route));
       if (
         !route || identity(route) !== row.destination || (thread && !next.separateThreads) || corrected
       ) {
@@ -400,15 +404,58 @@ export class Store {
   binding(job: Job): Binding {
     const dest = identity(job.route);
     const row = this.db
-      .prepare('SELECT key,target,destination FROM bindings WHERE bot=? AND scope=?')
+      .prepare(`SELECT key,target,destination,
+          target IS NULL AND rebuild_notices.binding_key IS NOT NULL AS rebuilding
+        FROM bindings LEFT JOIN rebuild_notices ON rebuild_notices.binding_key=key
+        WHERE bot=? AND scope=?`)
       .get(job.bot, job.scope);
-    if (row?.destination === dest)
+    if (row?.destination === dest) {
+      // Preserve a pending replacement's identity and notice while retrying with updated settings.
+      if (row.rebuilding) {
+        const route = this.currentRoute(job);
+        if (route && JSON.stringify(route) !== JSON.stringify(job.route)) {
+          job.route = route;
+          this.update(job);
+        }
+      }
       return { key: String(row.key), previous: row.target ? JSON.parse(String(row.target)) : undefined };
+    }
     const key = randomUUID();
     this.db
       .prepare('INSERT OR REPLACE INTO bindings(bot,scope,destination,key) VALUES(?,?,?,?)')
       .run(job.bot, job.scope, dest, key);
     return { key };
+  }
+  replaceArchivedBinding(job: Job, expectedKey: string) {
+    if (job.started || job.turnId || job.answer !== undefined) return false;
+    return this.atomic(() => {
+      const route = this.currentRoute(job);
+      if (route?.kind !== 'project' || (job.target && !this.current(job))) return false;
+      const previous = this.db
+        .prepare(`SELECT key,binding_key AS flagged FROM bindings
+          LEFT JOIN route_issues ON binding_key=key WHERE bot=? AND scope=?`)
+        .get(job.bot, job.scope);
+      if (previous?.key !== expectedKey) return false;
+
+      // Allocate the replacement before calling Paseo so retries reuse its IDs.
+      const key = randomUUID();
+      this.db.prepare('DELETE FROM bindings WHERE key=?').run(previous.key);
+      this.db
+        .prepare('INSERT INTO bindings(bot,scope,destination,key) VALUES(?,?,?,?)')
+        .run(job.bot, job.scope, identity(route), key);
+      if (previous.flagged) this.db.prepare('INSERT INTO route_issues(binding_key) VALUES(?)').run(key);
+      this.db.prepare('INSERT INTO rebuild_notices(binding_key) VALUES(?)').run(key);
+      this.update({ ...job, route, target: undefined });
+      return true;
+    });
+  }
+  rebuildNotice(job: Job) {
+    if (!job.target) return;
+    const notice = this.db
+      .prepare(`SELECT binding_key FROM rebuild_notices JOIN bindings ON binding_key=key
+        WHERE bot=? AND scope=? AND json_extract(target,'$.agentId')=?`)
+      .get(job.bot, job.scope, job.target.agentId)?.binding_key;
+    if (typeof notice === 'string') return notice;
   }
   bind(job: Job, key: string, target: BoundAgent) {
     this.atomic(() => {
@@ -468,6 +515,10 @@ export class Store {
         .run(job.seq);
       if (!completed.changes || !outcome) return;
       if (outcome === 'unconfirmed') this.recordIssue(job.bot);
+      else if (!job.failed) {
+        const notice = this.rebuildNotice(job);
+        if (notice) this.db.prepare('DELETE FROM rebuild_notices WHERE binding_key=?').run(notice);
+      }
       const summary = {
         outcome,
         turnId: job.turnId,

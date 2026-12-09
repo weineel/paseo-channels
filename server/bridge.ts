@@ -1,5 +1,5 @@
 import { setTimeout, setInterval, clearInterval, clearTimeout } from 'node:timers';
-import { ActionError, RouteReviewError } from './errors.ts';
+import { ActionError, ArchivedProjectWorkspaceError, RouteReviewError } from './errors.ts';
 import { credentialIdentity } from '../shared/channel-fields.ts';
 import type { Channel, ChannelAdapter, Credentials, ReplyStage, Transport } from '../shared/channel.ts';
 import {
@@ -195,6 +195,13 @@ export class Bridge {
   private assertCurrent(job: Job) {
     if (this.stopped || !this.store.current(job)) throw new ActionError('消息去向已改变。');
   }
+  private rebuildArchivedWorkspace(job: Job, expectedKey?: string) {
+    if (this.stopped || !this.store.current(job)) return;
+    const key = expectedKey ?? this.store.binding(job).key;
+    if (!this.store.replaceArchivedBinding(job, key)) {
+      this.waiting.set(job.seq, Date.now() + 5000);
+    }
+  }
   private async resolve(job: Job, binding: ReturnType<Store['binding']>, transport: Transport) {
     try {
       if (
@@ -228,7 +235,9 @@ export class Bridge {
       this.store.bind(job, binding.key, target);
     } catch (error) {
       if (this.stopped) return;
-      if (error instanceof ActionError) {
+      if (error instanceof ArchivedProjectWorkspaceError) {
+        this.rebuildArchivedWorkspace(job, binding.key);
+      } else if (error instanceof ActionError) {
         job.failed = true;
         job.answer = error.publicMessage;
         if (error instanceof RouteReviewError) this.store.saveRouteFailure(job, binding.key);
@@ -285,14 +294,18 @@ export class Bridge {
     if (this.stopped || !this.store.current(job)) return;
     if (job.answer === undefined) {
       const recovering = job.started;
-      job.started = true;
-      job.startedAt ??= Date.now();
-      this.store.update(job);
       let result;
       let needsRouteReview = false;
       try {
         result = await this.host.run(agent, job.key, job.message.text, recovering, {
           turnId: job.turnId,
+          projectWorkspaceId: job.route.kind === 'project' ? job.target?.workspaceId : undefined,
+          beforeSubmit: () => {
+            if (job.started) return;
+            job.started = true;
+            job.startedAt = Date.now();
+            this.store.update(job);
+          },
           onTurnKnown: (turnId) => {
             job.turnId = turnId;
             this.store.update(job);
@@ -300,6 +313,10 @@ export class Bridge {
           assertCurrent: () => this.assertCurrent(job),
         });
       } catch (error) {
+        if (error instanceof ArchivedProjectWorkspaceError) {
+          this.rebuildArchivedWorkspace(job);
+          return;
+        }
         if (!(error instanceof ActionError)) throw error;
         job.failed = true;
         needsRouteReview = error instanceof RouteReviewError;
@@ -334,7 +351,10 @@ export class Bridge {
       job.permissionRetryAt = undefined;
       job.replyFailures = 0;
       job.sentChunks = 0;
-      job.answer = result.text;
+      job.answer =
+        !job.failed && this.store.rebuildNotice(job)
+          ? `已创建新工作区，本次从新对话开始。\n\n${result.text || '本轮已完成。'}`
+          : result.text;
       job.answeredAt = Date.now();
       if (needsRouteReview) {
         if (!this.store.saveRouteFailure(job)) return;

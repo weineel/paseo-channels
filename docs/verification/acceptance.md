@@ -113,3 +113,11 @@ PASEO_CHANNEL_TEST_CLI="$(command -v paseo)" node --experimental-transform-types
 5. 保持界面关闭并重启验收 daemon。在线恢复后，从原飞书会话追问标记，核对工作区、agent 和前次相同。实测完成后记录脱敏的消息、话题、agent 与回合对应关系，补全 [GOAL.md](../../GOAL.md) 的实机验收项。
 
 在项目目录运行 `node scripts/feishu-acceptance.mjs status` 可查看两个连接的在线、配对和授权群计数。运行 `node scripts/feishu-acceptance.mjs report` 可核对实际送达记录、Paseo 回合、预先指定的输入及答复标记，以及飞书为开始提示、答复和完成表情返回的回执。报告将消息、会话、话题、工作区、agent 和回合 ID 转成摘要，字段缺失时保留为未知。该命令仅读取本机验收 daemon。
+
+## 项目模式归档重建
+
+隔离 Paseo 0.20.2 daemon 验证了工作区归档、按项目创建并复用新的工作区和 agent，以及显式选定的工作区归档后提示重选。路由回归验证了并发与重启复用、按最新配置重试、原群原话题回信、首条回复的单次提示，以及归档前已派发消息的原回合归属。[宿主集成测试](../../tests/paseo-host.integration.test.ts) · [路由回归测试](../../tests/route-review.test.ts)
+
+类型检查通过。全量测试启用隔离 daemon，73 项中 72 项通过。设置页「编辑时隐藏插件详情」用例在实现前的 `517ce13` 和本次改动中均因「详情」仍可见而失败。[设置页用例](../../tests/settings-ui.test.ts)
+
+Paseo 的工作区状态查询与消息提交是两次请求。插件在提交前复核归档状态，提交结果不明确时沿用原任务标识和回合归属。

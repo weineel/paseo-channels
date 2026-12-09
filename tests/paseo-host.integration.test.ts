@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { PaseoHost } from '../server/paseo.ts';
-import { RouteReviewError } from '../server/errors.ts';
+import { ArchivedProjectWorkspaceError, RouteReviewError } from '../server/errors.ts';
 import type { Route } from '../shared/model.ts';
 
 const exec = promisify(execFile);
@@ -151,6 +151,15 @@ test(
     );
     assert.match(follow.text, /CHANNEL-COLD-42/);
     await cli('workspace', 'archive', binding.workspaceId);
-    await assert.rejects(host.resolve(route, '已归档', key, binding), RouteReviewError);
+    await assert.rejects(host.resolve(route, '已归档', key, binding), ArchivedProjectWorkspaceError);
+    await assert.rejects(
+      host.resolve({ kind: 'workspace', workspaceId: binding.workspaceId, launch }, '已归档', key, binding),
+      RouteReviewError,
+    );
+    const rebuiltKey = randomUUID();
+    const rebuilt = await host.resolve(route, '重建后的工作区', rebuiltKey);
+    assert.notEqual(rebuilt.workspaceId, binding.workspaceId);
+    assert.notEqual(rebuilt.agentId, binding.agentId);
+    assert.deepEqual(await host.resolve(route, '重试重建', rebuiltKey), rebuilt);
   },
 );

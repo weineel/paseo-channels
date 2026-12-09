@@ -10,3 +10,5 @@ export class ActionError extends Error {
 }
 
 export class RouteReviewError extends ActionError {}
+
+export class ArchivedProjectWorkspaceError extends Error {}

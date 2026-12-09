@@ -1,7 +1,7 @@
-import { ActionError, RouteReviewError } from './errors.ts';
-import { execFile } from 'node:child_process';
+import { ActionError, ArchivedProjectWorkspaceError, RouteReviewError } from './errors.ts';
+import { execFile, type ExecException } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -22,10 +22,13 @@ const exec = promisify(execFile);
 const quiet = { debug() {}, info() {}, warn() {}, error() {} };
 type Binding = { workspaceId: string; agentId: string };
 type Page = Awaited<ReturnType<PaseoAgentHandle['timeline']['refetch']>>;
+type InspectWorkspaceRecovery = ReturnType<typeof createHostClient>['inspectWorkspaceRecovery'];
 export interface RunOptions {
   turnId?: string;
+  projectWorkspaceId?: string;
   onTurnKnown?(turnId: string): void;
   assertCurrent?(): void;
+  beforeSubmit?(): void;
 }
 // Only fixed, actionable business messages may be relayed to IM. SDK and
 // transport errors remain private and can be retried by the dispatcher.
@@ -54,33 +57,77 @@ async function readProject(api: PaseoApi, id: string): Promise<PaseoProject> {
   return project;
 }
 
+async function checkProjectDirectory(directory: string) {
+  try {
+    if ((await stat(directory)).isDirectory()) return;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
+  }
+  throw new RouteReviewError('项目目录不可用，请在设置页重新选择。');
+}
+
 async function projectBranches(project: PaseoProject): Promise<string[]> {
   if (project.projectKind !== 'git') return [];
   const { stdout } = await exec(
     'git',
     ['for-each-ref', '--format=%(refname:short)', 'refs/heads', 'refs/remotes'],
-    { cwd: project.projectRootPath, timeout: 10_000 },
-  );
+    { cwd: project.projectRootPath, timeout: 10_000, env: { ...process.env, LC_ALL: 'C' } },
+  ).catch((error: ExecException) => {
+    if (
+      error.code === 128 &&
+      /^fatal: not a git repository(?: \(or any of the parent directories\))?(?::|$)/.test(error.stderr ?? '')
+    ) {
+      throw new RouteReviewError('项目目录不再是 Git 仓库，请在设置页重新选择。');
+    }
+    throw error;
+  });
   return stdout
     .trim()
     .split('\n')
     .filter((ref) => ref && !ref.endsWith('/HEAD'));
 }
 
-async function readWorkspace(api: PaseoApi, id: string): Promise<PaseoWorkspace> {
-  const workspace = await api.workspaces.ref(id).refresh();
+function requireWorkspace(workspace: PaseoWorkspace | null): PaseoWorkspace {
   if (!workspace || workspace.archivingAt || !workspace.workspaceDirectory) {
     throw new RouteReviewError('工作区不可用或已归档，请在设置页重新选择消息去向。');
   }
   return workspace;
 }
 
-async function checkBinding(
-  api: PaseoApi,
+async function readWorkspace(api: PaseoApi, id: string): Promise<PaseoWorkspace> {
+  return requireWorkspace(await api.workspaces.ref(id).refresh());
+}
+
+async function findProjectWorkspace(
+  workspace: ReturnType<PaseoApi['workspaces']['ref']>,
+  inspect: InspectWorkspaceRecovery | undefined,
+): Promise<PaseoWorkspace | null> {
+  const current = await workspace.refresh();
+  if (current?.archivingAt) throw new Error('项目工作区正在归档，等待确认。');
+  if (current) return requireWorkspace(current);
+  if (!inspect) return null;
+
+  const recovery = await inspect(workspace.id);
+  const unknown = '无法确认项目工作区状态，等待重试。';
+  if (recovery.workspaceId !== workspace.id) throw new Error(unknown);
+  if (recovery.kind === 'unavailable' && recovery.reason === 'workspace_not_found') return null;
+  // These recovery states require an archived workspace, even if restoring it would fail.
+  if (
+    (recovery.kind === 'recoverable' && ['unarchive', 'restore'].includes(recovery.action)) ||
+    (recovery.kind === 'unavailable' &&
+      ['workspace_directory_missing', 'project_directory_missing', 'project_not_found'].includes(recovery.reason))
+  ) {
+    throw new ArchivedProjectWorkspaceError('项目工作区已归档。');
+  }
+  throw new Error(unknown);
+}
+
+function agentBinding(
+  snapshot: PaseoAgent | undefined,
   agentId: string,
   expectedWorkspace?: string,
-): Promise<Binding> {
-  const snapshot = (await api.agents.ref(agentId).refresh())?.agent;
+): Binding {
   if (
     !snapshot?.workspaceId ||
     snapshot.archivedAt ||
@@ -88,11 +135,21 @@ async function checkBinding(
   ) {
     throw new RouteReviewError('已绑定的聊天不可用，请在设置页重新选择消息去向。');
   }
-  await readWorkspace(api, snapshot.workspaceId);
   return { workspaceId: snapshot.workspaceId, agentId };
 }
 
-async function agentConfig(api: PaseoApi, launch: Launch, cwd: string): Promise<PaseoAgentConfig> {
+async function checkBinding(api: PaseoApi, agentId: string, expectedWorkspace?: string): Promise<Binding> {
+  const binding = agentBinding((await api.agents.ref(agentId).refresh())?.agent, agentId, expectedWorkspace);
+  await readWorkspace(api, binding.workspaceId);
+  return binding;
+}
+
+async function agentConfig(
+  api: PaseoApi,
+  launch: Launch,
+  cwd: string,
+  InvalidSelection = ActionError,
+): Promise<PaseoAgentConfig> {
   const profile =
     launch.kind === 'profile'
       ? (await api.config.get()).config.agentProfiles?.find(
@@ -110,11 +167,11 @@ async function agentConfig(api: PaseoApi, launch: Launch, cwd: string): Promise<
           options: undefined,
         }
       : profile;
-  if (!selection) throw new ActionError('选定的 Agent profile 已不存在。');
+  if (!selection) throw new InvalidSelection('选定的 Agent profile 已不存在。');
   const available = (await api.providers.listAvailable()).providers.find(
     (p) => p.provider === selection.provider,
   );
-  if (!available?.available) throw new ActionError('选定的 Provider 当前不可用。');
+  if (!available?.available) throw new InvalidSelection('选定的 Provider 当前不可用。');
   const [models, modes] = await Promise.all([
     api.providers.listModels(available.provider, { cwd }),
     api.providers.listModes(available.provider, { cwd }),
@@ -123,16 +180,17 @@ async function agentConfig(api: PaseoApi, launch: Launch, cwd: string): Promise<
   const model = selection.model
     ? models.models?.find((m) => m.id === selection.model)
     : (models.models?.find((m) => m.isDefault) ?? models.models?.find((m) => m.isSelectable !== false));
-  if (!model || model.isSelectable === false) throw new ActionError('所选模型不可用，请更新消息去向。');
+  if (!model || model.isSelectable === false)
+    throw new InvalidSelection('所选模型不可用，请更新消息去向。');
   const thinking = selection.thinkingOptionId;
   if (
     (launch.kind === 'provider' && model.thinkingOptions?.length && !thinking) ||
     (thinking && !model.thinkingOptions?.some((option) => option.id === thinking))
   ) {
-    throw new ActionError('请为所选模型选择有效的思考强度。');
+    throw new InvalidSelection('请为所选模型选择有效的思考强度。');
   }
   if (selection.modeId && !modes.modes?.some((option) => option.id === selection.modeId)) {
-    throw new ActionError('所选模式不可用，请更新消息去向。');
+    throw new InvalidSelection('所选模式不可用，请更新消息去向。');
   }
   return {
     provider: `${available.provider}/${model.id}`,
@@ -217,15 +275,18 @@ async function readTurn(
 export class PaseoHost {
   readonly #home: string;
   readonly #api?: PaseoApi;
+  readonly #inspectWorkspaceRecovery?: InspectWorkspaceRecovery;
   readonly #clients = new Set<ReturnType<typeof createHostClient>>();
   readonly #stop = new AbortController();
 
   constructor({
     home = process.env.PASEO_HOME ?? join(homedir(), '.paseo'),
     api,
-  }: { home?: string; api?: PaseoApi } = {}) {
+    inspectWorkspaceRecovery,
+  }: { home?: string; api?: PaseoApi; inspectWorkspaceRecovery?: InspectWorkspaceRecovery } = {}) {
     this.#home = home;
     this.#api = api;
+    this.#inspectWorkspaceRecovery = inspectWorkspaceRecovery;
   }
 
   async close() {
@@ -233,9 +294,9 @@ export class PaseoHost {
     await Promise.allSettled([...this.#clients].map((client) => client.close()));
   }
 
-  async #withApi<T>(action: (api: PaseoApi) => Promise<T>): Promise<T> {
+  async #withApi<T>(action: (api: PaseoApi, inspect?: InspectWorkspaceRecovery) => Promise<T>): Promise<T> {
     this.#stop.signal.throwIfAborted();
-    if (this.#api) return action(this.#api);
+    if (this.#api) return action(this.#api, this.#inspectWorkspaceRecovery);
     const lockFile = join(this.#home, 'paseo.pid');
     const readLock = async () =>
       JSON.parse(await readFile(lockFile, 'utf8')) as { pid: number; listen: string; serverId: string };
@@ -268,7 +329,7 @@ export class PaseoHost {
     try {
       await client.connect();
       this.#stop.signal.throwIfAborted();
-      return await action(api);
+      return await action(api, (id) => client.inspectWorkspaceRecovery(id));
     } finally {
       this.#clients.delete(client);
       await api.dispose().finally(() => client.close());
@@ -365,7 +426,13 @@ export class PaseoHost {
     previous?: Binding,
     assertCurrent?: () => void,
   ): Promise<Binding> {
-    return this.#withApi(async (api) => {
+    return this.#withApi(async (api, inspect) => {
+      if (previous && route.kind === 'project') {
+        const { workspaceId, agentId } = previous;
+        const snapshot = (await api.agents.ref(agentId).refresh())?.agent;
+        requireWorkspace(await findProjectWorkspace(api.workspaces.ref(workspaceId), inspect));
+        return agentBinding(snapshot, agentId, workspaceId);
+      }
       if (previous) return checkBinding(api, previous.agentId, previous.workspaceId);
       if (route.kind === 'agent') return checkBinding(api, route.agentId);
       // The binding key is a locally-generated UUID, persisted before the first
@@ -374,29 +441,31 @@ export class PaseoHost {
       const tag = createHash('sha256').update(key).digest('hex').slice(0, 16);
       const workspaceId = route.kind === 'workspace' ? route.workspaceId : `wks_${tag}`;
       const recovered = (await api.agents.ref(key).refresh())?.agent;
+      let workspace = api.workspaces.ref(workspaceId);
+      const existing = route.kind === 'project'
+        ? await findProjectWorkspace(workspace, inspect)
+        : requireWorkspace(await workspace.refresh());
       if (recovered) {
-        if (
-          recovered.archivedAt ||
-          recovered.workspaceId !== workspaceId ||
-          recovered.labels['paseo-channel.binding'] !== key
-        ) {
+        const binding = agentBinding(recovered, key, workspaceId);
+        if (recovered.labels['paseo-channel.binding'] !== key) {
           throw new RouteReviewError('已绑定的聊天不可用，请重新选择消息去向。');
         }
-        await readWorkspace(api, workspaceId);
-        return { workspaceId, agentId: key };
+        requireWorkspace(existing);
+        return binding;
       }
       const name = title.trim().slice(0, 200);
-      let workspace = api.workspaces.ref(workspaceId);
-      const existing = await workspace.refresh();
-      if (existing?.archivingAt || (!existing && route.kind === 'workspace')) {
-        throw new RouteReviewError('工作区不可用或已归档，请在设置页重新选择消息去向。');
-      }
       let config: PaseoAgentConfig;
       if (existing?.workspaceDirectory) {
-        config = await agentConfig(api, route.launch, existing.workspaceDirectory);
+        config = await agentConfig(
+          api,
+          route.launch,
+          existing.workspaceDirectory,
+          route.kind === 'project' ? RouteReviewError : ActionError,
+        );
       } else if (route.kind === 'project') {
         const project = await readProject(api, route.projectId);
-        config = await agentConfig(api, route.launch, project.projectRootPath);
+        await checkProjectDirectory(project.projectRootPath);
+        config = await agentConfig(api, route.launch, project.projectRootPath, RouteReviewError);
         if (route.baseBranch && !(await projectBranches(project)).includes(route.baseBranch)) {
           throw new RouteReviewError('基准分支不存在，请在设置页重新选择。');
         }
@@ -441,7 +510,7 @@ export class PaseoHost {
     recovering: boolean,
     options: RunOptions = {},
   ): Promise<{ text: string; turnId: string; permission?: boolean }> {
-    return this.#withApi(async (api) => {
+    return this.#withApi(async (api, inspect) => {
       const agent = api.agents.ref(agentId);
       let knownTurnId = options.turnId;
       let observation =
@@ -451,8 +520,12 @@ export class PaseoHost {
       if (!observation?.seen) {
         // Admission is durable in the host. Identical queued/completed sends
         // coalesce by key; a pending receipt of unknown outcome refuses replay.
+        if (!recovering && !knownTurnId && options.projectWorkspaceId) {
+          requireWorkspace(await findProjectWorkspace(api.workspaces.ref(options.projectWorkspaceId), inspect));
+        }
         this.#stop.signal.throwIfAborted();
         options.assertCurrent?.();
+        options.beforeSubmit?.();
         await agent.send(text, { messageId, activeTurnBehavior: 'queue' });
       }
       let unsettledAt: number | undefined;
