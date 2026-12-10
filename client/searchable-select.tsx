@@ -7,17 +7,22 @@ import {
   SettingsAction,
   SettingsInput,
   SettingsRow,
+  SettingsSelect,
 } from '@getpaseo/plugin/client/ui';
 
 type SelectOption<Value extends string> = { value: Value; label: string; keywords?: string };
 
-type SearchableSelectProps<Value extends string> = {
+type SettingsDropdownProps<Value extends string> = {
   surface: PluginSurfaceProps;
   label: string;
+  hint?: string;
   value: Value;
   options: readonly SelectOption<Value>[];
   onValueChange(value: Value): void;
   disabled?: boolean;
+};
+
+type SearchableSelectProps<Value extends string> = SettingsDropdownProps<Value> & {
   searchPlaceholder: string;
   noResults: string;
 };
@@ -108,7 +113,7 @@ function filterOptions<Value extends string>(options: readonly SelectOption<Valu
   });
 }
 
-function positionPopup(popup: HTMLDivElement, trigger: HTMLButtonElement) {
+function positionPopup(popup: HTMLDivElement, trigger: HTMLButtonElement, minWidth: number) {
   const viewport = window.visualViewport;
   const viewportLeft = viewport?.offsetLeft ?? 0;
   const viewportTop = viewport?.offsetTop ?? 0;
@@ -122,7 +127,7 @@ function positionPopup(popup: HTMLDivElement, trigger: HTMLButtonElement) {
   }
   const margin = 8;
   const gap = 4;
-  const width = Math.min(Math.max(anchor.width, 256), viewportWidth - margin * 2);
+  const width = Math.min(Math.max(anchor.width, minWidth), viewportWidth - margin * 2);
   const rightmostLeft = viewportLeft + viewportWidth - width - margin;
   const below = viewportBottom - anchor.bottom - gap - margin;
   const above = anchor.top - viewportTop - gap - margin;
@@ -134,9 +139,9 @@ function positionPopup(popup: HTMLDivElement, trigger: HTMLButtonElement) {
   popup.style.bottom = showBelow ? 'auto' : `${window.innerHeight - anchor.top + gap}px`;
 }
 
-function WebSearchableSelect<Value extends string>({
-  surface, label, value, options, onValueChange, disabled, searchPlaceholder, noResults,
-}: SearchableSelectProps<Value>) {
+function WebSettingsDropdown<Value extends string>({
+  surface, label, hint, value, options, onValueChange, disabled, search,
+}: SettingsDropdownProps<Value> & { search?: { placeholder: string; noResults: string } }) {
   const id = useId();
   const popupId = `${id}-menu`;
   const listId = `${id}-choices`;
@@ -147,7 +152,8 @@ function WebSearchableSelect<Value extends string>({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [activeValue, setActiveValue] = useState<Value>();
-  const results = filterOptions(options, query);
+  const results = search ? filterOptions(options, query) : options;
+  const minPopupWidth = search ? 256 : 200;
   const activeIndex = Math.max(0, results.findIndex((option) => option.value === activeValue));
   const displayedValue = options.find((option) => option.value === value)?.label ?? value;
   const { colors } = surface.theme;
@@ -171,7 +177,7 @@ function WebSearchableSelect<Value extends string>({
     }
     const reposition = (event: Event) => {
       if (event.target instanceof Node && popup.contains(event.target)) return;
-      positionPopup(popup, trigger);
+      positionPopup(popup, trigger, minPopupWidth);
     };
     const viewport = window.visualViewport;
     window.addEventListener('scroll', reposition, true);
@@ -184,7 +190,7 @@ function WebSearchableSelect<Value extends string>({
       viewport?.removeEventListener('resize', reposition);
       viewport?.removeEventListener('scroll', reposition);
     };
-  }, [open, disabled]);
+  }, [open, disabled, minPopupWidth]);
 
   useEffect(() => {
     if (!open) return;
@@ -203,7 +209,7 @@ function WebSearchableSelect<Value extends string>({
     onValueChange(value);
   }
 
-  function moveSearchFocus(event: KeyboardEvent<HTMLInputElement>) {
+  function handleSelectionKey(event: KeyboardEvent<HTMLElement>) {
     if (event.nativeEvent.isComposing) return;
     if (event.key === 'Escape') {
       event.preventDefault();
@@ -215,7 +221,10 @@ function WebSearchableSelect<Value extends string>({
       const step = event.key === 'ArrowDown' ? 1 : -1;
       const nextIndex = Math.min(results.length - 1, Math.max(0, activeIndex + step));
       setActiveValue(results[nextIndex]?.value);
-    } else if (event.key === 'Enter') {
+    } else if (!search && (event.key === 'Home' || event.key === 'End')) {
+      event.preventDefault();
+      setActiveValue(results[event.key === 'Home' ? 0 : results.length - 1]?.value);
+    } else if (event.key === 'Enter' || (!search && event.key === ' ')) {
       event.preventDefault();
       const option = results[activeIndex];
       if (option) choose(option.value);
@@ -223,7 +232,7 @@ function WebSearchableSelect<Value extends string>({
   }
 
   return (
-    <SettingsRow label={label}>
+    <SettingsRow label={label} hint={hint}>
       <style>{styles}</style>
       <button
         ref={triggerRef}
@@ -233,7 +242,7 @@ function WebSearchableSelect<Value extends string>({
         aria-expanded={open}
         aria-controls={listId}
         className="paseo-channels-search-picker-trigger"
-        style={palette}
+        style={search ? palette : { ...palette, maxWidth: 'min(260px, 56vw)' }}
         disabled={disabled}
         title={displayedValue}
         popoverTarget={popupId}
@@ -256,12 +265,12 @@ function WebSearchableSelect<Value extends string>({
           if (event.newState !== 'open') return;
           setQuery('');
           setActiveValue(value);
-          if (triggerRef.current) positionPopup(event.currentTarget, triggerRef.current);
+          if (triggerRef.current) positionPopup(event.currentTarget, triggerRef.current, minPopupWidth);
         }}
         onToggle={(event) => {
           const visible = event.currentTarget.matches(':popover-open');
           setOpen(visible);
-          if (visible) searchRef.current?.focus({ preventScroll: true });
+          if (visible) (searchRef.current ?? listRef.current)?.focus({ preventScroll: true });
         }}
         onBlur={(event) => {
           if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget) && event.relatedTarget !== triggerRef.current) {
@@ -269,21 +278,31 @@ function WebSearchableSelect<Value extends string>({
           }
         }}
       >
-        <input
-          ref={searchRef}
-          type="search"
-          aria-label={searchPlaceholder}
-          aria-controls={listId}
-          aria-activedescendant={open && results.length ? `${listId}-${activeIndex}` : undefined}
-          placeholder={searchPlaceholder}
-          value={query}
-          onChange={(event) => {
-            setQuery(event.currentTarget.value);
-            setActiveValue(undefined);
-          }}
-          onKeyDown={moveSearchFocus}
-        />
-        <div ref={listRef} id={listId} role="listbox" aria-label={label}>
+        {search && (
+          <input
+            ref={searchRef}
+            type="search"
+            aria-label={search.placeholder}
+            aria-controls={listId}
+            aria-activedescendant={open && results.length ? `${listId}-${activeIndex}` : undefined}
+            placeholder={search.placeholder}
+            value={query}
+            onChange={(event) => {
+              setQuery(event.currentTarget.value);
+              setActiveValue(undefined);
+            }}
+            onKeyDown={handleSelectionKey}
+          />
+        )}
+        <div
+          ref={listRef}
+          id={listId}
+          role="listbox"
+          aria-label={label}
+          aria-activedescendant={!search && open && results.length ? `${listId}-${activeIndex}` : undefined}
+          tabIndex={search ? undefined : -1}
+          onKeyDown={search ? undefined : handleSelectionKey}
+        >
           {results.map((option, index) => (
             <button
               key={option.value}
@@ -301,14 +320,14 @@ function WebSearchableSelect<Value extends string>({
             </button>
           ))}
         </div>
-        {!results.length && <div role="status">{noResults}</div>}
+        {search && !results.length && <div role="status">{search.noResults}</div>}
       </div>
     </SettingsRow>
   );
 }
 
 function ModalSearchableSelect<Value extends string>({
-  label, value, options, onValueChange, disabled, searchPlaceholder, noResults,
+  label, hint, value, options, onValueChange, disabled, searchPlaceholder, noResults,
 }: SearchableSelectProps<Value>) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -317,6 +336,7 @@ function ModalSearchableSelect<Value extends string>({
     <>
       <SettingsAction
         label={label}
+        hint={hint}
         actionLabel={options.find((option) => option.value === value)?.label ?? value}
         disabled={disabled}
         onPress={() => {
@@ -351,9 +371,18 @@ function ModalSearchableSelect<Value extends string>({
   );
 }
 
-export function SearchableSelect<Value extends string>(props: SearchableSelectProps<Value>) {
-  if (props.surface.layout.platform === 'web' && typeof HTMLElement !== 'undefined' && 'showPopover' in HTMLElement.prototype) {
-    return <WebSearchableSelect {...props} />;
+function supportsWebPopover(surface: PluginSurfaceProps) {
+  return surface.layout.platform === 'web' && typeof HTMLElement !== 'undefined' && 'showPopover' in HTMLElement.prototype;
+}
+
+export function SettingsDropdown<Value extends string>({ surface, ...props }: SettingsDropdownProps<Value>) {
+  if (supportsWebPopover(surface)) return <WebSettingsDropdown surface={surface} {...props} />;
+  return <SettingsSelect {...props} />;
+}
+
+export function SearchableSelect<Value extends string>({ searchPlaceholder, noResults, ...props }: SearchableSelectProps<Value>) {
+  if (supportsWebPopover(props.surface)) {
+    return <WebSettingsDropdown {...props} search={{ placeholder: searchPlaceholder, noResults }} />;
   }
-  return <ModalSearchableSelect {...props} />;
+  return <ModalSearchableSelect {...props} searchPlaceholder={searchPlaceholder} noResults={noResults} />;
 }

@@ -1,11 +1,8 @@
-import type { CSSProperties } from 'react';
 import type { PluginSurfaceProps } from '@getpaseo/plugin/client';
 import {
   SettingsCard,
   SettingsInput,
-  SettingsRow,
   SettingsSection,
-  SettingsSelect,
   SettingsSwitch,
 } from '@getpaseo/plugin/client/ui';
 import {
@@ -16,51 +13,7 @@ import {
   type Connection,
 } from '../shared/model.ts';
 import { useSettingsTranslation } from './i18n.ts';
-
-const progressDetailSelectStyles = `
-  .paseo-channels-progress-detail {
-    min-height: 32px;
-    max-width: 100%;
-    padding: 0 12px;
-    border: 1px solid var(--detail-border);
-    border-radius: 999px;
-    background: var(--detail-control);
-    color: var(--detail-text);
-    font: inherit;
-    font-size: 13px;
-    cursor: pointer;
-  }
-  .paseo-channels-progress-detail:focus-visible {
-    outline: 2px solid var(--detail-accent);
-    outline-offset: 2px;
-  }
-  @supports (appearance: base-select) {
-    .paseo-channels-progress-detail, .paseo-channels-progress-detail::picker(select) {
-      appearance: base-select;
-    }
-    .paseo-channels-progress-detail::picker(select) {
-      margin-top: 4px;
-      padding: 4px;
-      border: 1px solid var(--detail-border);
-      border-radius: 8px;
-      background: var(--detail-control);
-      color: var(--detail-text);
-      box-shadow: 0 4px 16px rgb(0 0 0 / 20%);
-    }
-    .paseo-channels-progress-detail::picker-icon { color: var(--detail-muted); }
-    .paseo-channels-progress-detail option {
-      padding: 6px 8px;
-      border-radius: 4px;
-    }
-    .paseo-channels-progress-detail option:checked,
-    .paseo-channels-progress-detail option:hover { background: var(--detail-highlight); }
-    .paseo-channels-progress-detail option::checkmark {
-      order: 1;
-      margin-inline-start: auto;
-      color: var(--detail-muted);
-    }
-  }
-`;
+import { SettingsDropdown } from './searchable-select.tsx';
 
 export function FeedbackSettings({
   connection,
@@ -81,17 +34,6 @@ export function FeedbackSettings({
     receiptOptions.push({ value: 'text', label: t(progressEnabled ? 'receiptText' : 'receiptTextPaused') });
   }
   receiptOptions.push({ value: 'off', label: t('receiptOff') });
-  const detailOptions = [
-    { value: 'stages', label: t('stagesOnly') },
-    { value: 'tools', label: t('stagesAndTools') },
-  ] as const;
-  const detailSelect = {
-    label: t('progressDetail'),
-    value: connection.progressDetail ?? defaultFeedbackSettings.progressDetail,
-    options: detailOptions,
-    onValueChange: (progressDetail: NonNullable<Connection['progressDetail']>) => onChange({ progressDetail }),
-  };
-  const { colors } = surface.theme;
   return (
     <SettingsSection title={t('progressAndReplies')}>
       <SettingsCard>
@@ -102,7 +44,8 @@ export function FeedbackSettings({
         />
         {progressEnabled && (
           <>
-            <SettingsSelect
+            <SettingsDropdown
+              surface={surface}
               label={t('answerPlacement')}
               value={connection.answerPlacement ?? defaultFeedbackSettings.answerPlacement}
               options={
@@ -113,30 +56,16 @@ export function FeedbackSettings({
               }
               onValueChange={(answerPlacement) => onChange({ answerPlacement })}
             />
-            {surface.layout.platform === 'web' ? (
-              <SettingsRow label={detailSelect.label}>
-                <style>{progressDetailSelectStyles}</style>
-                <select
-                  aria-label={detailSelect.label}
-                  className="paseo-channels-progress-detail"
-                  style={{
-                    '--detail-border': colors.border,
-                    '--detail-control': colors.surface1,
-                    '--detail-highlight': colors.surface2,
-                    '--detail-text': colors.foreground,
-                    '--detail-muted': colors.foregroundMuted,
-                    '--detail-accent': colors.accent,
-                  } as CSSProperties}
-                  value={detailSelect.value}
-                  onChange={(event) => {
-                    const option = detailOptions.find(({ value }) => value === event.currentTarget.value);
-                    if (option) detailSelect.onValueChange(option.value);
-                  }}
-                >
-                  {detailOptions.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
-                </select>
-              </SettingsRow>
-            ) : <SettingsSelect {...detailSelect} />}
+            <SettingsDropdown
+              surface={surface}
+              label={t('progressDetail')}
+              value={connection.progressDetail ?? defaultFeedbackSettings.progressDetail}
+              options={[
+                { value: 'stages', label: t('stagesOnly') },
+                { value: 'tools', label: t('stagesAndTools') },
+              ] as const}
+              onValueChange={(progressDetail) => onChange({ progressDetail })}
+            />
             {connection.channel === 'dingtalk' && (
               <SettingsInput
                 label={t('cardTemplateId')}
@@ -149,14 +78,16 @@ export function FeedbackSettings({
         )}
         {connection.channel === 'feishu' && (
           <>
-            <SettingsSelect
+            <SettingsDropdown
+              surface={surface}
               label={t('acknowledgement')}
               value={receiptMode}
               options={receiptOptions}
               onValueChange={(receiptFeedback) => onChange({ receiptFeedback })}
             />
             {receiptMode === 'reaction' && (
-              <SettingsSelect
+              <SettingsDropdown
+                surface={surface}
                 label={t('reactionEmoji')}
                 hint={t('reactionPermission')}
                 value={connection.receiptEmoji ?? defaultFeishuReceiptEmoji}
