@@ -80,7 +80,7 @@ test('宿主首次确认时已完成，原进度消息直接显示答案和终�
   ]);
 });
 
-test('飞书工具调用摘要更新后刷新原消息，重启续发答复时保留明细', async (t) => {
+test('飞书新增网页来源后更新原消息，重启续发答复时保留来源', async (t) => {
   const fixture = progressFixture(t, 'feishu');
   const views: ProgressView[] = [];
   const transport: Transport = {
@@ -96,8 +96,12 @@ test('飞书工具调用摘要更新后刷新原消息，重启续发答复时�
   };
   const first = new RunProgress(fixture.job, transport, fixture.store, fixture.settings, () => {});
   assert.ok(await first.start());
-  const initial = { calls: [{ title: '搜索 · 第 1 次', status: '执行中' }], omitted: 0 };
-  const updated = { calls: [{ title: '项目搜索 · progressCard', status: '执行中' }], omitted: 0 };
+  const call = { title: '网页搜索 · 飞书折叠面板', status: '已完成' };
+  const initial = { calls: [call], omitted: 0 };
+  const updated = {
+    calls: [{ ...call, sources: [{ title: '飞书折叠面板文档', url: 'https://open.feishu.cn/document' }] }],
+    omitted: 0,
+  };
   await first.observe('执行中', '搜索 · 执行中', initial);
   await first.observe('执行中', '搜索 · 执行中', updated);
   await first.observe('执行中', '搜索 · 执行中', updated);

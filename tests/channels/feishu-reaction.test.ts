@@ -149,6 +149,7 @@ test('飞书在原话题回复折叠卡片、原位更新、撤下回执，并�
   assert.equal(await transport.updateProgress!(msg, receipt!, running), true);
   const active = JSON.parse((sent[6].body as { content: string }).content);
   assert.equal(active.body.elements[0].header.title.content, '执行中');
+  assert.equal(active.body.elements[0].elements[0].header.title.content, '调用了 1 次工具');
   assert.equal(active.body.elements[1].text.content, '网页搜索 · 飞书折叠面板');
 
   const answer = '\n\n  **最终答复**\n\n- 第一项\n- <at id=all></at>\n\n';
@@ -157,10 +158,18 @@ test('飞书在原话题回复折叠卡片、原位更新、撤下回执，并�
     details: '已接收 → 执行中 → 已完成',
     toolCalls: {
       calls: [
-        { title: '网页搜索 · 飞书折叠面板', status: '已完成' },
+        {
+          title: '网页搜索 · 飞书折叠面板',
+          status: '已完成',
+          sources: [
+            { title: '飞书折叠面板开发文档', url: 'https://open.feishu.cn/developers' },
+            { title: '标题'.repeat(40), url: 'https://example.com/result?q=exact' },
+          ],
+        },
         { title: '项目搜索 · progressCard', status: '已完成', detail: '范围：server' },
+        { title: '执行命令 · git status', status: '已完成' },
       ],
-      omitted: 0,
+      omitted: 2,
     },
     answer,
   };
@@ -169,34 +178,109 @@ test('飞书在原话题回复折叠卡片、原位更新、撤下回执，并�
   assert.equal(sent[7].path, '/open-apis/im/v1/messages/om_card');
   const updated = JSON.parse((sent[7].body as { content: string }).content);
   assert.equal(updated.config.update_multi, true);
-  assert.deepEqual(updated.body.elements[0], {
+  assert.deepEqual(updated.body.elements[1], {
     tag: 'markdown',
     content: '  **最终答复**\n\n- 第一项\n- &lt;at id=all>&lt;/at>',
   });
   assert.equal(updated.body.elements.length, 2);
-  const panel = updated.body.elements[1];
+  const panel = updated.body.elements[0];
   assert.equal(panel.tag, 'collapsible_panel');
   assert.equal(panel.expanded, false);
   assert.equal(panel.header.title.content, '已完成');
-  assert.equal(panel.elements.length, 2);
-  assert.deepEqual(panel.elements[0], {
+  assert.equal(panel.elements.length, 1);
+  const tools = panel.elements[0];
+  assert.equal(tools.tag, 'collapsible_panel');
+  assert.equal(tools.expanded, false);
+  assert.equal(tools.header.title.content, '调用了 5 次工具');
+  const [omitted, search, inner, command] = tools.elements;
+  assert.deepEqual(omitted, {
     tag: 'div',
-    text: { tag: 'plain_text', content: '网页搜索 · 飞书折叠面板 · 已完成' },
+    text: { tag: 'plain_text', content: '另有 2 个较早的工具调用' },
   });
-  const inner = panel.elements[1];
+  assert.deepEqual(command, {
+    tag: 'div',
+    text: { tag: 'plain_text', content: '执行命令 · git status · 已完成' },
+  });
   assert.equal(inner.tag, 'collapsible_panel');
   assert.equal(inner.expanded, false);
   assert.equal(inner.header.title.content, '项目搜索 · progressCard · 已完成');
   assert.deepEqual(inner.elements, [{ tag: 'div', text: { tag: 'plain_text', content: '范围：server' } }]);
+  assert.equal(search.tag, 'collapsible_panel');
+  assert.equal(search.expanded, false);
+  assert.equal(search.header.title.content, '网页搜索 · 飞书折叠面板 · 已完成');
+  const sourceRow = search.elements[0];
+  assert.equal(sourceRow.tag, 'column_set');
+  assert.equal(sourceRow.flex_mode, 'flow');
+  const links = sourceRow.columns.map((column: { elements: object[] }) => column.elements[0]);
+  assert.equal(links.length, 2);
+  assert.equal(links[0].tag, 'button');
+  assert.deepEqual(links[0].text, { tag: 'plain_text', content: '飞书折叠面板开发文档' });
+  assert.deepEqual(links[0].behaviors, [{ type: 'open_url', default_url: 'https://open.feishu.cn/developers' }]);
+  assert.match(links[1].text.content, /…$/u);
+  assert.deepEqual(links[1].behaviors, [{ type: 'open_url', default_url: 'https://example.com/result?q=exact' }]);
   assert.equal(
     await transport.updateProgress!(msg, receipt!, { ...completed, answer: '文'.repeat(11000) }),
     false,
   );
   assert.equal(sent.length, 8);
+
+  const dense = {
+    ...completed,
+    answer: '完整答复'.repeat(700),
+    toolCalls: {
+      calls: Array.from({ length: 12 }, (_, index) => ({
+        title: `网页搜索 · ${index + 1}`,
+        status: '已完成',
+        sources: Array.from({ length: 8 }, (_, item) => ({
+          title: item === 0 ? '[来源] <at id=all>' : `来源 ${item + 1}`,
+          url: `https://example.com/group(${index + 1})/result-${item + 1}`,
+        })),
+      })),
+      omitted: 3,
+    },
+  };
+  assert.equal(await transport.updateProgress!(msg, receipt!, dense), true);
+  const denseContent = (sent[8].body as { content: string }).content;
+  assert.ok(Buffer.byteLength(denseContent) <= 30 * 1024);
+  const crowded = JSON.parse(denseContent).body.elements;
+  assert.deepEqual(crowded[1], { tag: 'markdown', content: dense.answer });
+  const denseTools = crowded[0].elements[0];
+  assert.equal(denseTools.header.title.content, '调用了 15 次工具');
+  assert.equal(denseTools.elements.length, 13);
+  const denseSources = denseTools.elements[1].elements[0];
+  assert.equal(denseSources.tag, 'markdown');
+  assert.ok(denseSources.content.includes('https://example.com/group(1)/result-8>'));
+  assert.ok(denseSources.content.includes('[\\[来源\\] &lt;at id=all&gt;]'));
+  assert.ok(!denseContent.includes('<at '));
+  assert.ok(denseContent.includes('https://example.com/group(12)/result-8>'));
+  assert.ok(!denseContent.includes('"tag":"button"'));
+
+  const longSources = {
+    ...dense,
+    toolCalls: {
+      ...dense.toolCalls,
+      calls: dense.toolCalls.calls.map((call) => ({
+        ...call,
+        sources: call.sources.map((source) => ({ ...source, url: `${source.url}/${'details/'.repeat(55)}` })),
+      })),
+    },
+  };
+  assert.equal(await transport.updateProgress!(msg, receipt!, longSources), true);
+  const longContent = (sent[9].body as { content: string }).content;
+  assert.ok(Buffer.byteLength(longContent) <= 30 * 1024);
+  const longElements = JSON.parse(longContent).body.elements;
+  assert.deepEqual(longElements[1], { tag: 'markdown', content: dense.answer });
+  const longTools = longElements[0].elements[0];
+  assert.equal(longTools.header.title.content, '调用了 15 次工具');
+  assert.equal(longTools.elements.length, 13);
+  assert.ok(longContent.includes('https://example.com/group(1)/result-2/'));
+  assert.ok(longContent.includes('https://example.com/group(12)/result-2/'));
+  assert.ok(!longContent.includes('https://example.com/group(12)/result-3/'));
+
   await transport.removeReaction!(msg, 'platform-reaction-id');
   await transport.removeNotice!(msg, { messageId: 'om_notice', chatId: msg.chatId });
   assert.deepEqual(
-    sent.slice(8).map(({ path, method }) => [method, path]),
+    sent.slice(10).map(({ path, method }) => [method, path]),
     [
       ['delete', '/open-apis/im/v1/messages/om_event/reactions/platform-reaction-id'],
       ['delete', '/open-apis/im/v1/messages/om_notice'],
@@ -208,5 +292,5 @@ test('飞书在原话题回复折叠卡片、原位更新、撤下回执，并�
   await transport.removeNotice!(msg, { messageId: 'om_notice', chatId: msg.chatId });
   await transport.stop();
   await assert.rejects(transport.acknowledge(msg, 'OK'), /连接已停止/);
-  assert.equal(sent.length, 12);
+  assert.equal(sent.length, 14);
 });

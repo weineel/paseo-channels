@@ -39,10 +39,13 @@ export interface ReplyReceipt {
   chatId?: string;
   threadId?: string;
 }
+export const maxProgressSources = 8;
+
 export interface ProgressToolCall {
   title: string;
   status: string;
   detail?: string;
+  sources?: { title: string; url: string }[];
 }
 export interface ProgressToolCalls {
   calls: ProgressToolCall[];

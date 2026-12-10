@@ -159,6 +159,61 @@ test('飞书进度按发生顺序显示可以区分的搜索动作和最终状�
   }]]);
 });
 
+test('飞书只从对应网页搜索展示最早的八条可公开且不重复的来源', async () => {
+  const sources = Array.from({ length: 9 }, (_, index) => ({
+    title: `搜索结果 ${index + 1}`,
+    url: `https://docs.example.com/result/${index + 1}`,
+  }));
+  function search(turnId: string, callId: string, query: string, webResults?: typeof sources, toolName = 'web_search') {
+    return { turnId, item: { type: 'tool_call', callId, name: 'web_search', status: 'completed', detail: {
+      type: 'search', toolName, query,
+      content: '仅供 agent 使用的原始搜索结果 https://docs.example.com/raw-result', webResults,
+    } } };
+  }
+  const page = {
+    agent: { status: 'idle' },
+    entries: [
+      { turnId: 'own', item: { type: 'user_message', clientMessageId: 'm', text: '请求' } },
+      search('own', 'search-1', '验证码 987654', [
+        { title: '内网', url: 'http://127.0.0.1:8000/page' },
+        { title: '企业内网', url: 'https://wiki.company.local/page' },
+        { title: '私有协议', url: 'file:///private/info.txt' },
+        { title: '签名链接', url: 'https://docs.example.com/path?access%5Ftoken=hidden' },
+        { title: '片段凭据', url: 'https://docs.example.com/path#access_token=hidden' },
+        { title: '内嵌密码', url: 'https://someone:hidden@docs.example.com/path' },
+        { title: '验证码 012345', url: 'https://docs.example.com/private-title' },
+        { title: 'Password: 123456', url: 'https://docs.example.com/credential-title' },
+        { title: '短授权链接', url: 'https://docs.example.com/path?auth_key=123456' },
+        { title: '临时页面', url: 'https://docs.example.com/path?opaque=abcdefghijklmnopqrstuvwxyz012345' },
+        { title: '临时页面', url: 'https://docs.example.com/path#abcdefghijklmnopqrstuvwxyz012345' },
+        { title: '分享的页面', url: 'https://docs.example.com/access_token/abcdef012345' },
+        { title: '误导\u202e标题', url: 'https://docs.example.com/bidi' },
+        sources[0],
+        { title: '重复来源', url: 'https://DOCS.EXAMPLE.COM:443/result/1' },
+        ...sources.slice(1),
+      ]),
+      search('other', 'foreign', '另一回合搜索', [{ title: '另一回合', url: 'https://docs.example.com/foreign' }]),
+      search('own', 'search-2', '另一项搜索'),
+      search('own', 'search-3', '继续搜索', [{ title: '独立结果', url: 'https://docs.example.com/other?q=search#section' }]),
+      search('own', 'search-4', '查项目文件', [{ title: '项目内容', url: 'https://docs.example.com/local-tool' }], 'grep'),
+      { turnId: 'own', item: { type: 'assistant_message', text: '最终答案' } },
+    ],
+  };
+  const api = { agents: { ref: () => ({ timeline: { refetch: async () => page } }) } };
+  const snapshots: ProgressToolCalls[] = [];
+  await new PaseoHost({ api: api as never }).run('agent', 'm', '请求', true, {
+    includeToolDetails: true,
+    onProgress: async (_stage, _tools, calls) => { if (calls) snapshots.push(calls); },
+  });
+  assert.deepEqual(snapshots[0]?.calls, [
+    { title: '网页搜索 #1', status: '已完成', sources: sources.slice(0, 8) },
+    { title: '网页搜索 · 另一项搜索', status: '已完成' },
+    { title: '网页搜索 · 继续搜索', status: '已完成',
+      sources: [{ title: '独立结果', url: 'https://docs.example.com/other?q=search#section' }] },
+    { title: '项目搜索 · 查项目文件', status: '已完成' },
+  ]);
+});
+
 test('飞书只分享可辨认的操作摘要并省去私有工具参数和结果', async () => {
   function tool(callId: string, name: string, detail: object) {
     return { turnId: 'owned', item: { type: 'tool_call', name, callId, detail, status: 'completed' } };
@@ -220,10 +275,12 @@ test('较早的工具调用仍在运行时，飞书继续显示该活动摘要',
       { turnId: 'owned', item: { type: 'user_message', clientMessageId: 'm', text: '请求' } },
       { turnId: 'owned', item: { type: 'tool_call', name: 'grep', callId: 'first', status: 'running',
         detail: { type: 'search', toolName: 'grep', query: 'progressCard' } } },
-      ...Array.from({ length: 12 }, (_, index) => ({
+      ...Array.from({ length: 11 }, (_, index) => ({
         turnId: 'owned', item: { type: 'tool_call', name: 'Read', callId: `read${index}`, status: 'completed',
           detail: { type: 'read', filePath: `test${index}.md` } },
       })),
+      { turnId: 'owned', item: { type: 'tool_call', name: 'unknown', callId: 'last', status: 'running',
+        detail: { type: 'unknown' } } },
       { turnId: 'owned', item: { type: 'assistant_message', text: '最终答案' } },
     ],
   };

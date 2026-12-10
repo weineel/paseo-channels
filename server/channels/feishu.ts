@@ -1,7 +1,7 @@
 import { ReactionRejectedError } from '../errors.ts';
 import { loadSdk } from './sdk.ts';
 import type { Client, HttpInstance, WSClient } from '@larksuiteoapi/node-sdk';
-import type { ChannelAdapter, Incoming, ProgressView } from '../../shared/channel.ts';
+import { maxProgressSources, type ChannelAdapter, type Incoming, type ProgressToolCall, type ProgressView } from '../../shared/channel.ts';
 import type { ConnectionError } from '../../shared/model.ts';
 import { credential, diagnosticCodes, replyBatch, replyKey, textChunks } from './common.ts';
 import { readFeishuHistory } from './feishu-history.ts';
@@ -94,7 +94,44 @@ export function feishuReply(message: Incoming, text: string, batch: string, inde
   return replyPayload(message, 'text', JSON.stringify({ text }), batch, index);
 }
 
-function progressCard(view: ProgressView) {
+const maxProgressCardBytes = 30 * 1024;
+const maxProgressCardElements = 200;
+
+function sourceLabel(title: string) {
+  const characters = Array.from(title);
+  return characters.length > 24 ? `${characters.slice(0, 24).join('')}…` : title;
+}
+
+function sourceElements(sources: NonNullable<ProgressToolCall['sources']>, layout: 'buttons' | 'links') {
+  if (layout === 'links') {
+    const links = sources.map(({ title, url }) => {
+      const label = sourceLabel(title)
+        .replace(/[\\[\]`*_]/g, '\\$&')
+        .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+      const destination = url.replace(/[<>\\\s]/g, encodeURIComponent).replaceAll('&', '&amp;');
+      return `[${label}](<${destination}>)`;
+    });
+    return { tag: 'markdown', content: links.join(' · ') };
+  }
+  return {
+    tag: 'column_set',
+    flex_mode: 'flow',
+    horizontal_spacing: '4px',
+    columns: sources.map(({ title, url }) => ({
+      tag: 'column',
+      width: 'auto',
+      elements: [{
+        tag: 'button',
+        type: 'default',
+        size: 'tiny',
+        text: { tag: 'plain_text', content: sourceLabel(title) },
+        behaviors: [{ type: 'open_url', default_url: url }],
+      }],
+    })),
+  };
+}
+
+function renderProgressCard(view: ProgressView, sourceLayout: 'buttons' | 'links', sourcesPerCall = maxProgressSources) {
   const text = (content: string) => ({ tag: 'plain_text', content });
   const paragraph = (content: string) => ({ tag: 'div', text: text(content) });
   const panel = (title: string, elements: object[], elementId?: string) => ({
@@ -120,26 +157,56 @@ function progressCard(view: ProgressView) {
   const calls = view.toolCalls?.calls ?? [];
   const rows = calls.map((call) => {
     const label = `${call.title} · ${call.status}`;
-    return call.detail ? panel(label, [paragraph(call.detail)]) : paragraph(label);
+    const details: object[] = call.detail ? [paragraph(call.detail)] : [];
+    const sources = call.sources?.slice(0, sourcesPerCall);
+    if (sources?.length) {
+      details.push(sourceElements(sources, sourceLayout));
+    }
+    return details.length ? panel(label, details) : paragraph(label);
   });
-  if (view.toolCalls?.omitted) {
-    rows.unshift(paragraph(`另有 ${view.toolCalls.omitted} 个较早的工具调用`));
+  const omitted = view.toolCalls?.omitted ?? 0;
+  if (omitted) {
+    rows.unshift(paragraph(`另有 ${omitted} 个较早的工具调用`));
   }
   const activity = view.title === '执行中' && view.toolCalls?.activeTitle;
-  const status = calls.length ? panel(view.title, rows, 'progress') : paragraph(view.title);
-  return JSON.stringify({
+  const status = calls.length
+    ? panel(view.title, [panel(`调用了 ${calls.length + omitted} 次工具`, rows, 'tools')], 'progress')
+    : paragraph(view.title);
+  return {
     schema: '2.0',
     config: { update_multi: true },
     body: {
       padding: '8px 12px',
       vertical_spacing: '4px',
       elements: [
-        ...(answer ? [{ tag: 'markdown', content: answer }] : []),
         status,
+        ...(answer ? [{ tag: 'markdown', content: answer }] : []),
         ...(activity ? [paragraph(activity)] : []),
       ],
     },
-  });
+  };
+}
+
+function countCardElements(value: object): number {
+  return Number('tag' in value) + Object.values(value)
+    .filter((child): child is object => typeof child === 'object' && child !== null)
+    .reduce((count, child) => count + countCardElements(child), 0);
+}
+
+function progressCard(view: ProgressView) {
+  const card = renderProgressCard(view, 'buttons');
+  const content = JSON.stringify(card);
+  if (!view.toolCalls?.calls.some((call) => call.sources?.length) ||
+    (Buffer.byteLength(content) <= maxProgressCardBytes && countCardElements(card) <= maxProgressCardElements)) {
+    return content;
+  }
+
+  // Pack sources into fewer card elements, then shorten each list if the card is still too large.
+  for (const sourcesPerCall of [maxProgressSources, 4, 2, 1]) {
+    const compact = JSON.stringify(renderProgressCard(view, 'links', sourcesPerCall));
+    if (Buffer.byteLength(compact) <= maxProgressCardBytes) return compact;
+  }
+  return JSON.stringify(renderProgressCard(view, 'links', 0));
 }
 
 // SDK errors include the raw HTTP request. Report only adapter-owned status.
@@ -394,7 +461,7 @@ export const feishu: ChannelAdapter = {
       },
       async startProgress(message, view) {
         const content = progressCard(view);
-        if (Buffer.byteLength(content) > 30 * 1024) return undefined;
+        if (Buffer.byteLength(content) > maxProgressCardBytes) return undefined;
         const { data } = replyPayload(message, 'interactive', content, 'progress', 0);
         const result = await messageRequest<FeishuReplyReceipt>(
           'POST',
@@ -408,7 +475,7 @@ export const feishu: ChannelAdapter = {
       async updateProgress(message, receipt, view) {
         if (receipt.chatId && receipt.chatId !== message.chatId) return false;
         const content = progressCard(view);
-        if (Buffer.byteLength(content) > 30 * 1024) return false;
+        if (Buffer.byteLength(content) > maxProgressCardBytes) return false;
         await messageRequest('PATCH', encodeURIComponent(receipt.messageId), { content });
         return true;
       },
