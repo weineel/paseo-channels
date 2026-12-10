@@ -1,5 +1,6 @@
 import { clearTimeout, setTimeout } from 'node:timers';
 import type { ChannelAdapter, Incoming, ProgressView } from '../../shared/channel.ts';
+import { downloadAvatar, trustedAvatarUrl } from './avatar.ts';
 import { credential, diagnosticCodes, digest, textChunks } from './common.ts';
 
 const base = 'https://api.dingtalk.com/v1.0';
@@ -254,6 +255,18 @@ export function dingtalkAdapter(
           abort.abort();
           clearTimeout(retry);
           socket?.close();
+        },
+        async avatar(group) {
+          if (!group?.chatId || abort.signal.aborted) return;
+          const result = await request<{ chatbotInstanceVOList?: { robotCode: string; downloadIconURL?: string | null }[] }>(
+            base + '/robot/getBotListInGroup', { openConversationId: group.chatId }, await robotToken(),
+          );
+          const robotCode = group.robotCode || clientId;
+          const ownBot = result?.chatbotInstanceVOList?.find((bot) => bot.robotCode === robotCode);
+          const avatar = ownBot?.downloadIconURL;
+          if (avatar === null || avatar === '') return null;
+          const url = trustedAvatarUrl(avatar, ['static.dingtalk.com', 'down.dingtalk.com', 'img.alicdn.com']);
+          if (url) return downloadAvatar(fetcher, url, abort.signal);
         },
         async startProgress(message, view, cardTemplateId) {
           if (!cardTemplateId?.trim()) return;

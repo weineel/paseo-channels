@@ -7,9 +7,9 @@ import { PLUGIN_NAME } from '../shared/identity.ts';
 
 async function openSettings(
   browser: Browser,
-  fixture: 'empty' | 'legacy-feishu' | 'route-review' | 'connection-error' | 'pair-once-fails' | 'large-catalog' | 'group-names' | 'feishu-private-access' | 'feishu-slow-senders' | 'two-connections' = 'empty',
+  fixture: 'empty' | 'legacy-feishu' | 'route-review' | 'connection-error' | 'pair-once-fails' | 'large-catalog' | 'group-names' | 'feishu-private-access' | 'feishu-slow-senders' | 'two-connections' | 'copy-connections' | 'connection-tabs' = 'empty',
   locale = 'zh-CN',
-  { hostDetails = false, surface = 'settings', viewport = { width: 390, height: 844 } } = {},
+  { hostDetails = false, surface = 'settings', viewport = { width: 390, height: 844 }, useClock = false } = {},
 ) {
   const controls = fileURLToPath(new URL('./settings-ui/host-controls.tsx', import.meta.url));
   const client = fileURLToPath(new URL('./settings-ui/client.ts', import.meta.url));
@@ -32,6 +32,7 @@ async function openSettings(
     ],
   });
   const page = await browser.newPage({ viewport });
+  if (useClock) await page.clock.install();
   const workspaceStyle = surface === 'workspace' ? '<style>html, body, #root { height: 100%; margin: 0; }</style>' : '';
   const plugin = `${workspaceStyle}<div id="root" data-fixture="${fixture}" data-locale="${locale}" data-surface="${surface}"></div>`;
   await page.setContent(
@@ -148,7 +149,7 @@ test('the workspace panel keeps the draft until switching connections is confirm
     await root.evaluate((element) => element.removeAttribute('data-list-unavailable'));
     await button('重试').click();
 
-    await chooseFromPicker(page, '机器人连接', '已有的飞书机器人');
+    await button('已有的飞书机器人').click();
     await expect(name).toHaveValue('已有的飞书机器人');
     await button('新建连接').click();
     await expect(name).toHaveValue('');
@@ -157,6 +158,141 @@ test('the workspace panel keeps the draft until switching connections is confirm
     assert.equal(await root.getAttribute('data-rpc-mutations'), null);
     assert.deepEqual(await page.pageErrors(), []);
   } finally {
+    await browser.close();
+  }
+});
+
+test('copying a saved connection preserves preferences and creates a separate disabled connection', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'copy-connections', 'zh-CN', {
+      surface: 'workspace',
+      viewport: { width: 1000, height: 740 },
+    });
+    const root = page.locator('#root');
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const field = (name: string) => page.getByLabel(name, { exact: true });
+    const copy = button('复制 项目答疑');
+    const dialog = page.getByRole('dialog');
+
+    await expect(field('连接名称')).toHaveValue('备用 Discord');
+    await field('连接名称').fill('备用机器人未保存的修改');
+    await copy.click();
+    await expect(dialog.getByRole('button', { name: '继续编辑' })).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    await expect(field('连接名称')).toHaveValue('备用机器人未保存的修改');
+    await copy.click();
+    await dialog.getByRole('button', { name: '放弃修改' }).click();
+    await expect(field('连接名称')).toHaveValue('项目答疑（副本）');
+    await expect(field('启用连接')).not.toBeChecked();
+    await expect(field('App ID')).toHaveValue('');
+    await expect(field('App Secret')).toHaveValue('');
+    await expect(field('消息去向')).toHaveValue('');
+    await expect(page.getByText('oc_test', { exact: true })).toHaveCount(0);
+    await expect(page.getByText('ou_saved', { exact: true })).toHaveCount(0);
+    await expect(picker(page, '最终答复位置')).toHaveText('另发一条回复');
+    await expect(picker(page, '回应表情')).toHaveText('🤔 思考');
+    await expect(root).toHaveAttribute('data-modified', 'true');
+    await expect(root).not.toHaveAttribute('data-rpc-mutations');
+
+    await button('取消').click();
+    await expect(field('连接名称')).toHaveValue('备用 Discord');
+    await copy.click();
+    await button('保存连接').click();
+    await expect(button('项目答疑（副本）')).toHaveAttribute('aria-current', 'true');
+    await expect(root).toHaveAttribute('data-rpc-mutations', 'save');
+    await expect(root).toHaveAttribute('data-modified', 'false');
+    await button('项目答疑').click();
+    await expect(field('启用连接')).toBeChecked();
+    await expect(field('消息去向')).toHaveValue('agent');
+    assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('the narrow connection tabs wrap and keep the same avatars, statuses and actions as the sidebar', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'connection-tabs', 'zh-CN', {
+      viewport: { width: 1040, height: 780 },
+    });
+    const navigation = page.getByRole('complementary', { name: '机器人连接' });
+    const feishu = navigation.getByRole('button', { name: '研发项目的飞书机器人', exact: true });
+    const discord = navigation.getByRole('button', { name: 'Discord community team', exact: true });
+    const copyDiscord = navigation.getByRole('button', { name: '复制 Discord community team', exact: true });
+    const newConnection = navigation.getByRole('button', { name: '新建连接', exact: true });
+    const names = ['研发项目的飞书机器人', '技术支持的钉钉机器人', 'Discord community team', 'Telegram support assistant'];
+
+    for (const width of [1040, 320]) {
+      await page.setViewportSize({ width, height: 780 });
+      await expect(feishu.getByText('研', { exact: true })).toBeVisible();
+      await expect(discord.locator('img')).toHaveJSProperty('naturalWidth', 1);
+      await expect(discord.getByText('Discord · 已停用', { exact: true })).toBeVisible();
+      await expect(copyDiscord).toBeVisible();
+      await expect(newConnection).toBeVisible();
+    }
+
+    const labels = await Promise.all(names.map((name) => navigation.getByRole('button', { name, exact: true }).boundingBox()));
+    assert.ok(new Set(labels.map((box) => box?.y)).size > 1);
+    assert.equal(await navigation.evaluate((element) => element.scrollWidth <= element.clientWidth), true);
+    await expect(navigation.getByText('机器人连接', { exact: true })).toHaveCount(0);
+    await expect(navigation.getByRole('combobox')).toHaveCount(0);
+    await discord.click();
+    await expect(discord).toHaveAttribute('aria-current', 'true');
+  } finally {
+    await browser.close();
+  }
+});
+
+test('an avatar stays visible through a failed replacement and retries while online', async () => {
+  const browser = await chromium.launch();
+  let failReplacement = () => {};
+  const waitToFail = new Promise<void>((resolve) => { failReplacement = resolve; });
+  try {
+    const page = await openSettings(browser, 'connection-tabs', 'zh-CN', { useClock: true });
+    const connection = page.getByRole('button', { name: 'Discord community team', exact: true });
+    const original = connection.locator('img[src^="data:"]');
+    await expect(original).toBeVisible();
+    const dataUrl = await original.getAttribute('src');
+    assert.ok(dataUrl);
+    const replacementUrl = 'https://avatars.test/discord.png';
+    const replacement = connection.locator(`img[src="${replacementUrl}"]`);
+    let requests = 0;
+    await page.route(replacementUrl, async (route) => {
+      if (++requests === 1) {
+        await waitToFail;
+        await route.abort();
+      } else {
+        await route.fulfill({ contentType: 'image/png', body: Buffer.from(dataUrl.split(',')[1], 'base64') });
+      }
+    });
+    const root = page.locator('#root');
+    await root.evaluate((element, url) => element.setAttribute('data-avatar-override', url), replacementUrl);
+    await page.clock.runFor(5_000);
+    await expect(replacement).toBeAttached();
+    await expect(replacement).toBeHidden();
+    await expect(original).toBeVisible();
+
+    failReplacement();
+    await expect(replacement).toHaveCount(0);
+    await expect(original).toBeVisible();
+    await expect(connection).toHaveAttribute('aria-description', 'Discord · 已连接');
+    assert.equal(requests, 1);
+
+    await page.clock.runFor(30_000);
+    await expect(replacement).toBeVisible();
+    await expect(original).toHaveCount(0);
+    assert.equal(requests, 2);
+
+    await root.evaluate((element) => element.setAttribute('data-avatar-override', ''));
+    await page.clock.runFor(5_000);
+    await expect(connection.getByText('D', { exact: true })).toBeVisible();
+    await expect(connection.locator('img')).toHaveCount(0);
+    assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    failReplacement();
     await browser.close();
   }
 });

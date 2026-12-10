@@ -78,6 +78,8 @@ export interface Delivery {
 export interface Transport {
   start(): Promise<void>;
   stop(): Promise<void>;
+  /** A credential-free image source, null when absent, or undefined when unavailable. */
+  avatar?(group?: { chatId: string; robotCode?: string }): Promise<string | null | undefined>;
   /** Optional lookup of the display name for a group or direct conversation. */
   chatName?(
     chat: { kind: 'group'; chatId: string } | { kind: 'dm'; chatId: string; senderId: string },

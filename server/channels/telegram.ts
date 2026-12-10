@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ChannelAdapter, Incoming, ProgressView } from '../../shared/channel.ts';
+import { downloadAvatar, maxAvatarBytes } from './avatar.ts';
 import { credential, diagnosticCodes, textChunks } from './common.ts';
 
 interface BotUser {
@@ -128,6 +129,7 @@ export function telegramAdapter(fetcher: typeof fetch = fetch): ChannelAdapter {
       const controller = new AbortController();
       const { signal } = controller;
       let poll: Promise<void> | undefined;
+      let botId: number | undefined;
       const api = botApi(fetcher, token, signal);
 
       async function updates(bot: BotUser) {
@@ -166,6 +168,7 @@ export function telegramAdapter(fetcher: typeof fetch = fetch): ChannelAdapter {
             const bot = await getBot(api);
             if (signal.aborted) return;
             identified?.(String(bot.id));
+            botId = bot.id;
             poll = updates(bot);
           } catch (error) {
             if (!signal.aborted) {
@@ -177,6 +180,23 @@ export function telegramAdapter(fetcher: typeof fetch = fetch): ChannelAdapter {
         async stop() {
           controller.abort();
           await poll;
+        },
+        async avatar() {
+          if (botId === undefined || signal.aborted) return;
+          const profile = await api<{ total_count: number; photos: { file_id: string; file_size?: number }[][] }>(
+            'getUserProfilePhotos', { user_id: botId, limit: 1 }, 5000,
+          );
+          if (profile?.total_count === 0) return null;
+          const photo = profile?.photos?.[0]?.find(({ file_id, file_size }) =>
+            typeof file_id === 'string' && file_id && (file_size === undefined || file_size <= maxAvatarBytes),
+          );
+          if (!photo) return;
+          const file = await api<{ file_path?: string; file_size?: number }>('getFile', { file_id: photo.file_id }, 5000);
+          if (typeof file?.file_path !== 'string' || (file.file_size ?? 0) > maxAvatarBytes) return;
+          if (!file.file_path.split('/').every((segment) => /^[a-z0-9_][a-z0-9_.-]*$/i.test(segment))) return;
+          const url = new URL('https://api.telegram.org');
+          url.pathname = `/file/bot${token}/${file.file_path}`;
+          return downloadAvatar(fetcher, url.href, signal);
         },
         async typing(message) {
           await api('sendChatAction', { ...topicTarget(message), action: 'typing' }, 4000);

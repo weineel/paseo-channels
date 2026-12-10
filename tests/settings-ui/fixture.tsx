@@ -79,7 +79,7 @@ if (fixture === 'legacy-feishu' || fixture === 'route-review' || fixture === 'tw
     }),
   });
 }
-if (fixture === 'two-connections') {
+if (fixture === 'two-connections' || fixture === 'copy-connections') {
   rows.set('second', {
     id: 'second',
     channel: 'discord',
@@ -92,6 +92,49 @@ if (fixture === 'two-connections') {
     hasCredentials: false,
     status: 'disabled',
   });
+}
+if (fixture === 'copy-connections') {
+  rows.set('source', {
+    id: 'source',
+    channel: 'feishu',
+    name: '项目答疑',
+    enabled: true,
+    progressEnabled: true,
+    answerPlacement: 'reply',
+    progressDetail: 'stages',
+    receiptEmoji: 'THINKING',
+    route: { kind: 'agent', agentId: 'a', share: true },
+    groups: [{ chatId: 'oc_test', members: ['ou_saved'], separateThreads: false }],
+    dmOverrides: [{ senderId: 'ou_saved', route: { kind: 'agent', agentId: 'a', share: false } }],
+    revision: 'source',
+    owner: 'ou_owner',
+    hasCredentials: true,
+    status: 'online',
+  });
+}
+if (fixture === 'connection-tabs') {
+  for (const [id, name, channel] of [
+    ['feishu', '研发项目的飞书机器人', 'feishu'],
+    ['dingtalk', '技术支持的钉钉机器人', 'dingtalk'],
+    ['discord', 'Discord community team', 'discord'],
+    ['telegram', 'Telegram support assistant', 'telegram'],
+  ] as const) {
+    rows.set(id, {
+      id,
+      channel,
+      name,
+      enabled: false,
+      groups: [],
+      dmOverrides: [],
+      revision: id,
+      owner: null,
+      hasCredentials: true,
+      status: 'disabled',
+      ...(channel === 'discord' && {
+        avatarUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf2sAAAAASUVORK5CYII=',
+      }),
+    });
+  }
 }
 if (fixture === 'group-names') {
   rows.set('named-groups', {
@@ -172,6 +215,15 @@ async function invoke(method: string, input: unknown) {
     }
     case 'connections.list':
       if (root.dataset.listUnavailable === 'true') throw new Error('Connection list temporarily unavailable');
+      if (fixture === 'connection-tabs' && root.dataset.avatarOverride !== undefined) {
+        return [...rows.values()].map((row) => row.id === 'discord'
+          ? {
+              ...row,
+              status: 'online',
+              avatarUrl: root.dataset.avatarOverride || undefined,
+            }
+          : row);
+      }
       return [...rows.values()];
     case ownerNameRpc.name: {
       const { id } = ownerNameRpc.input.parse(input);

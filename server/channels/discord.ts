@@ -1,6 +1,7 @@
 import { loadSdk } from './sdk.ts';
 import type { Client, InteractionReplyOptions } from 'discord.js';
 import type { ChannelAdapter, Incoming } from '../../shared/channel.ts';
+import { trustedAvatarUrl } from './avatar.ts';
 import { credential, diagnosticCodes, replyBatch, replyKey, textChunks } from './common.ts';
 
 const progressButtonPrefix = 'paseo:progress:';
@@ -65,6 +66,7 @@ export const discord: ChannelAdapter = {
   create(credentials, receive, status, identified, lookupProgress) {
     const token = credential(credentials, 'token');
     let client: Client | undefined;
+    let readyUser: Client['user'] | undefined;
     let stopped = false;
     let botId: string | undefined;
     return {
@@ -97,7 +99,10 @@ export const discord: ChannelAdapter = {
           }
           gateway.on(Events.ClientReady, (ready) => {
             bindIdentity(ready.user.id);
-            if (!stopped) status('online');
+            if (!stopped) {
+              readyUser = ready.user;
+              status('online');
+            }
           });
           gateway.on(Events.ShardResume, () => {
             if (!stopped) status('online');
@@ -162,6 +167,12 @@ export const discord: ChannelAdapter = {
       async stop() {
         stopped = true;
         await client?.destroy();
+      },
+      async avatar() {
+        const user = client?.user ?? readyUser;
+        if (stopped || !user || user.id !== botId) return;
+        const avatar = user.avatarURL?.({ extension: 'png', forceStatic: true, size: 64 });
+        return avatar === null ? null : trustedAvatarUrl(avatar, ['cdn.discordapp.com']);
       },
       async typing(message) {
         if (!client || stopped) return;

@@ -215,6 +215,54 @@ test('Telegram token rotation checks the stable getMe ID before accepting any up
   await transport.stop();
 });
 
+test('Telegram exposes a bounded image for the connected bot without exposing its authenticated file URL', async (t) => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+yWioAAAAASUVORK5CYII=';
+  const image = Buffer.from(png, 'base64');
+  const downloads: string[] = [];
+  let filePath = 'photos/file_1.png';
+  let hasPhoto = true;
+  let downloadBody: Uint8Array<ArrayBuffer> = new Uint8Array(image);
+  const transport = telegramAdapter(async (url, init) => {
+    const request = new URL(String(url));
+    const ok = (result: unknown) => Response.json({ ok: true, result });
+    if (request.pathname.startsWith('/file/')) {
+      downloads.push(request.href);
+      assert.equal(init?.redirect, 'error');
+      return new Response(downloadBody, { headers: { 'content-type': 'image/png' } });
+    }
+    switch (request.pathname.split('/').at(-1)) {
+      case 'getMe': return ok({ id: 68, username: 'identity' });
+      case 'getUpdates': return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+      });
+      case 'getUserProfilePhotos':
+        assert.deepEqual(JSON.parse(String(init?.body)), { user_id: 68, limit: 1 });
+        return ok(hasPhoto ? { total_count: 1, photos: [[{ file_id: 'small', width: 160, height: 160 }]] }
+          : { total_count: 0, photos: [] });
+      case 'getFile':
+        assert.deepEqual(JSON.parse(String(init?.body)), { file_id: 'small' });
+        return ok({ file_path: filePath });
+      default: return assert.fail('Unexpected Telegram method');
+    }
+  }).create({ token: 'fixture-token' }, async () => {}, () => {});
+  t.after(() => transport.stop());
+
+  assert.equal(await transport.avatar!(), undefined);
+  await transport.start();
+  assert.equal(await transport.avatar!(), 'data:image/png;base64,' + png);
+  assert.deepEqual(downloads, ['https://api.telegram.org/file/botfixture-token/photos/file_1.png']);
+  downloadBody = new Uint8Array(256 * 1024 + 1);
+  downloadBody.set(image);
+  assert.equal(await transport.avatar!(), undefined);
+  downloadBody = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"/>');
+  assert.equal(await transport.avatar!(), undefined);
+  filePath = 'https://example.invalid/unsafe.png';
+  assert.equal(await transport.avatar!(), undefined);
+  assert.equal(downloads.length, 3);
+  hasPhoto = false;
+  assert.equal(await transport.avatar!(), null);
+});
+
 test('Telegram resumes polling after a network failure, accepts a private message and replies in the same chat', async (t) => {
   let attempts = 0;
   const events: Incoming[] = [],

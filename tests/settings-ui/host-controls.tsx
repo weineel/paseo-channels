@@ -2,6 +2,8 @@ import type { AriaRole, ComponentProps, CSSProperties, ReactNode } from 'react';
 import type * as ui from '@getpaseo/plugin/client/ui';
 
 export const Keyboard = { dismiss() {} };
+export const AccessibilityInfo = { setAccessibilityFocus() {} };
+export function findNodeHandle() { return null; }
 
 type NativeStyle = CSSProperties & {
   paddingHorizontal?: CSSProperties['padding'];
@@ -87,6 +89,10 @@ export function Icon({ name, size }: ComponentProps<typeof ui.Icon>) {
 
 export function FlatList() {
   throw new Error('Native list is unavailable in the web settings fixture');
+}
+
+export function Image() {
+  throw new Error('Native image is unavailable in the web settings fixture');
 }
 
 export const Modal = {

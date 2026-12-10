@@ -37,10 +37,13 @@ interface Host {
 interface Live {
   transport: Transport;
   status: PublicConnection['status'];
+  refreshAvatar(): void;
   connectionError?: ConnectionError;
   retry?: ReturnType<typeof setTimeout>;
 }
 const nameLookupBatchSize = 8;
+const dingtalkAvatarAttemptLimit = 5;
+type AvatarGroup = { chatId: string; robotCode?: string };
 
 export class Bridge {
   private live = new Map<string, Live>();
@@ -57,7 +60,7 @@ export class Bridge {
   ) {}
 
   list(): PublicConnection[] {
-    return this.store.list().map((c) => this.liveConnection(c));
+    return this.store.list({ includeAvatars: true }).map((c) => this.liveConnection(c));
   }
   async ownerName(id: string) {
     const entry = this.live.get(id);
@@ -216,8 +219,12 @@ export class Bridge {
     if (!c.enabled || credentials) await this.disconnect(c.id);
     const latest = this.store.list().find((item) => item.id === c.id);
     if (latest?.enabled && !this.live.has(c.id)) this.connect(latest);
+    if (latest?.channel === 'dingtalk' && latest.groups.length) this.live.get(c.id)?.refreshAvatar();
     this.wake();
-    if (latest) return this.liveConnection(latest);
+    if (latest) {
+      const avatarUrl = this.store.avatar(latest.id);
+      return this.liveConnection({ ...latest, ...(avatarUrl && { avatarUrl }) });
+    }
   }
   async remove(id: string, revision: string) {
     this.store.remove(id, revision);
@@ -235,11 +242,42 @@ export class Bridge {
     const credentials = this.store.credentials(c.id);
     if (!credentials) return;
     const current = () => this.live.get(c.id) === entry && !this.stopped;
+    const dingtalk = c.channel === 'dingtalk';
+    const observedAvatarGroups = new Map<string, AvatarGroup>();
+    const groupLookupKey = ({ chatId, robotCode }: AvatarGroup) => JSON.stringify([chatId, robotCode ?? credentials.clientId]);
+    const nextAvatarGroup = (tried: Set<string>, knownGroupAttempts: number) => {
+      // Remembered groups can be stale. Reserve a separate budget for fresh group events.
+      if (tried.size - knownGroupAttempts < dingtalkAvatarAttemptLimit) {
+        const observations = [...observedAvatarGroups.values()].reverse();
+        const observed = observations.find((group) => !tried.has(groupLookupKey(group)));
+        if (observed) return observed;
+      }
+      if (knownGroupAttempts >= dingtalkAvatarAttemptLimit) return;
+      const knownIds = [
+        ...this.store.discoveries(c.id).map(({ chatId }) => chatId),
+        ...this.store.configuredGroupIds(c.id),
+      ];
+      const chatId = knownIds.find((id) => !observedAvatarGroups.has(id) && !tried.has(groupLookupKey({ chatId: id })));
+      return chatId ? { chatId } : undefined;
+    };
     const transport = this.adapters[c.channel].create(
       credentials,
       async (m) => {
         if (!current()) return;
         const result = this.store.accept(c.id, m);
+        if (dingtalk && transport.avatar && m.kind === 'group' && m.mentioned) {
+          const group = { chatId: m.chatId, robotCode: m.replyData?.robotCode };
+          const previous = observedAvatarGroups.get(group.chatId);
+          if (!previous || groupLookupKey(previous) !== groupLookupKey(group)) {
+            observedAvatarGroups.delete(group.chatId);
+            observedAvatarGroups.set(group.chatId, group);
+            if (observedAvatarGroups.size > dingtalkAvatarAttemptLimit) {
+              const oldest = observedAvatarGroups.keys().next().value;
+              if (oldest !== undefined) observedAvatarGroups.delete(oldest);
+            }
+            refreshAvatar();
+          }
+        }
         if (result === 'paired')
           await transport.reply(m, '配对成功。现在可以在 Paseo 设置页为该连接选择消息去向。');
         if (result === 'queued') this.wake();
@@ -251,11 +289,42 @@ export class Bridge {
       (chatId, sourceId, progressId) =>
         current() ? this.store.progressDetails(c.id, chatId, sourceId, progressId) : undefined,
     );
-    const entry: Live = { transport, status: 'connecting' };
+    let avatarLookup: { tried: Set<string>; knownGroupAttempts: number; running: boolean; complete: boolean } | undefined;
+    const refreshAvatar = () => {
+      const lookup = transport.avatar?.bind(transport);
+      if (!lookup || entry.status !== 'online') return;
+      const state = avatarLookup ??= { tried: new Set<string>(), knownGroupAttempts: 0, running: false, complete: false };
+      if (state.running || state.complete || (!dingtalk && state.tried.size > 0)) return;
+      state.running = true;
+      void Promise.resolve().then(async () => {
+        const isCurrentLookup = () => current() && avatarLookup === state;
+        try {
+          while (isCurrentLookup()) {
+            const group = dingtalk ? nextAvatarGroup(state.tried, state.knownGroupAttempts) : undefined;
+            if (dingtalk && !group) return;
+            state.tried.add(group ? groupLookupKey(group) : '');
+            if (group && !observedAvatarGroups.has(group.chatId)) state.knownGroupAttempts++;
+            const avatar = await Promise.resolve()
+              .then(() => isCurrentLookup() ? lookup(group) : undefined)
+              .catch(() => undefined);
+            if (!isCurrentLookup()) return;
+            if (avatar !== undefined && this.store.saveAvatar(c.id, avatar)) {
+              state.complete = true;
+              return;
+            }
+            if (!dingtalk) return;
+          }
+        } finally {
+          state.running = false;
+        }
+      }).catch(() => {});
+    };
+    const entry: Live = { transport, status: 'connecting', refreshAvatar };
     this.live.set(c.id, entry);
     const changed = (status: Live['status'], failure?: ConnectionError) => {
       if (!current()) return;
       entry.status = status;
+      if (status !== 'online') avatarLookup = undefined;
       if (status === 'error') {
         entry.connectionError = failure ?? entry.connectionError ?? { stage: 'startup', codes: [] };
         if (entry.retry) return;
@@ -270,7 +339,10 @@ export class Bridge {
         entry.connectionError = undefined;
         clearTimeout(entry.retry);
         entry.retry = undefined;
-        if (status === 'online') this.wake();
+        if (status === 'online') {
+          refreshAvatar();
+          this.wake();
+        }
       }
     };
     void transport.start().catch(() => changed('error'));

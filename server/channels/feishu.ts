@@ -3,6 +3,7 @@ import { loadSdk } from './sdk.ts';
 import type { Client, HttpInstance, WSClient } from '@larksuiteoapi/node-sdk';
 import { maxProgressSources, type ChannelAdapter, type Incoming, type ProgressToolCall, type ProgressView } from '../../shared/channel.ts';
 import type { ConnectionError } from '../../shared/model.ts';
+import { trustedAvatarUrl } from './avatar.ts';
 import { credential, diagnosticCodes, replyBatch, replyKey, textChunks } from './common.ts';
 import { readFeishuHistory } from './feishu-history.ts';
 
@@ -254,7 +255,14 @@ function senderNameUrl(senderId: string) {
 const maxContactRequests = 8;
 const failedContactRetryMs = 30_000;
 const tokenRequestTimeoutMs = 5_000;
+const botInfoUrl = '/open-apis/bot/v3/info';
 type NameLookup = { name?: string; retryAt?: number; lookup: Promise<string | undefined> };
+type BotInfo = { code: number; bot?: { open_id?: string; avatar_url?: string | null } };
+
+function botAvatar(info: BotInfo) {
+  const avatar = info.bot?.avatar_url;
+  return avatar === null || avatar === '' ? null : trustedAvatarUrl(avatar, ['.feishucdn.com']);
+}
 
 async function requestName(client: Client, url: string, onSettled?: () => void): Promise<string | undefined> {
   const timeout = 700;
@@ -289,6 +297,9 @@ export const feishu: ChannelAdapter = {
     const names = new Map<string, NameLookup>();
     let client: Client | undefined;
     let socket: WSClient | undefined;
+    let botId: string | undefined;
+    let startupInfo: BotInfo | undefined;
+    let avatarRequest: AbortController | undefined;
     let stopped = false;
     let contactRequests = 0;
     async function lookupName(url: string, contact = false) {
@@ -310,6 +321,7 @@ export const feishu: ChannelAdapter = {
       return entry.name;
     }
     function reportFailure(stage: 'sdk' | 'identity' | 'socket', error: unknown) {
+      avatarRequest?.abort();
       const codes = diagnosticCodes(error);
       // The SDK's terminal endpoint-discovery error wraps the numeric code in its message.
       if (stage === 'socket' && error instanceof Error && !codes.length) {
@@ -361,7 +373,7 @@ export const feishu: ChannelAdapter = {
                 if (!url.endsWith('/open-apis/auth/v3/tenant_access_token/internal')) {
                   return http.post(url, data, options);
                 }
-                // The SDK gets a token before forwarding the contact request's abort signal.
+                // The SDK gets a token before forwarding the request's abort signal.
                 const tokenOptions = {
                   ...options,
                   timeout: tokenRequestTimeoutMs,
@@ -372,14 +384,13 @@ export const feishu: ChannelAdapter = {
             },
           });
           client = api;
-          const bot = await api.request<{ code: number; bot?: { open_id?: string } }>({
-            method: 'GET',
-            url: '/open-apis/bot/v3/info',
-          });
+          const bot = await api.request<BotInfo>({ method: 'GET', url: botInfoUrl });
           if (stopped) return;
           const ownId = bot.bot?.open_id;
           if (bot.code !== 0 || !ownId)
             throw Object.assign(new Error('身份验证失败'), { code: bot.code });
+          botId = ownId;
+          startupInfo = bot;
           stage = 'socket';
           const dispatcher = new sdk.EventDispatcher({
             loggerLevel: sdk.LoggerLevel.fatal,
@@ -402,10 +413,15 @@ export const feishu: ChannelAdapter = {
               if (!stopped) status('online');
             },
             onReconnected: () => {
-              if (!stopped) status('online');
+              if (stopped) return;
+              startupInfo = undefined;
+              avatarRequest?.abort();
+              status('online');
             },
             onReconnecting: () => {
-              if (!stopped) status('connecting');
+              if (stopped) return;
+              avatarRequest?.abort();
+              status('connecting');
             },
             onError: (error) => {
               if (!stopped) reportFailure('socket', error);
@@ -421,7 +437,37 @@ export const feishu: ChannelAdapter = {
       },
       async stop() {
         stopped = true;
+        avatarRequest?.abort();
         socket?.close({ force: true });
+      },
+      async avatar() {
+        if (!client || stopped || !botId) return;
+        if (startupInfo) {
+          const info = startupInfo;
+          startupInfo = undefined;
+          return botAvatar(info);
+        }
+        avatarRequest?.abort();
+        const request = new AbortController();
+        avatarRequest = request;
+        const timeout = 1_500;
+        const signal = AbortSignal.any([request.signal, AbortSignal.timeout(timeout)]);
+        // Token acquisition can precede the SDK's own HTTP timeout.
+        const canceled = new Promise<undefined>((resolve) => {
+          signal.addEventListener('abort', () => resolve(undefined), { once: true });
+        });
+        try {
+          const info = await Promise.race([
+            client.request<BotInfo>({ method: 'GET', url: botInfoUrl, timeout, signal }),
+            canceled,
+          ]);
+          if (!signal.aborted && info?.code === 0 && info.bot?.open_id === botId) return botAvatar(info);
+        } catch {
+          // A failed avatar lookup does not affect the active connection.
+        } finally {
+          if (avatarRequest === request) avatarRequest = undefined;
+          request.abort();
+        }
       },
       chatName(message) {
         return message.kind === 'group'

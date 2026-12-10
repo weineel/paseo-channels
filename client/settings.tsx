@@ -69,6 +69,22 @@ function createConnection(): Connection {
   return { id, channel: 'feishu', name: '', enabled: true, groups: [], dmOverrides: [] };
 }
 
+function copyConnection(source: Connection, name: string): Connection {
+  return {
+    ...createConnection(),
+    channel: source.channel,
+    name,
+    enabled: false,
+    progressEnabled: source.progressEnabled,
+    answerPlacement: source.answerPlacement,
+    progressDetail: source.progressDetail,
+    receiptFeedback: source.receiptFeedback,
+    receiptEmoji: source.receiptEmoji,
+    removeStartReceipt: source.removeStartReceipt,
+    completionReaction: source.completionReaction,
+  };
+}
+
 type OptionsRequest = { provider: string; workspaceId?: string; projectId?: string };
 
 async function validateRoute(
@@ -227,6 +243,7 @@ function destinationName(route: Route | undefined, catalog: Catalog | undefined,
 
 function ConnectionEditor({
   initial,
+  copied,
   current,
   revision,
   initialPairing,
@@ -240,6 +257,7 @@ function ConnectionEditor({
   surface,
 }: {
   initial: Connection;
+  copied: boolean;
   current?: PublicConnection;
   revision?: string;
   initialPairing?: Promise<PairingResult>;
@@ -276,7 +294,7 @@ function ConnectionEditor({
   const canRequestPermissions = Boolean(appId || current?.hasCredentials);
   const needsPrivateAccessReview = current?.channel === 'feishu' && !!current.owner && !current.feishuPrivateAccess;
   const privateAccessConfirmed = needsPrivateAccessReview && confirmedPrivateDraft === draft;
-  const changed = privateAccessConfirmed || connectionChanged(initial, draft, credentials);
+  const changed = copied || privateAccessConfirmed || connectionChanged(initial, draft, credentials);
   const dirty = changed || ruleChanged;
   useLayoutEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
   const platformPrivateAccess = draft.channel === 'feishu' && (!current || current.feishuPrivateAccess === 'platform');
@@ -570,9 +588,11 @@ function ConnectionEditor({
 }
 
 type Editing = (
-  | { kind: 'new'; connection: Connection; previousId?: string }
+  | { kind: 'new'; connection: Connection; previousId?: string; copied?: true }
   | { kind: 'existing'; connection: PublicConnection; pairing?: Promise<PairingResult> }
 ) & { revealHeader?: boolean };
+
+type EditorAction = { kind: 'new' } | { kind: 'select' | 'copy'; id: string };
 
 function SettingsContent({ surface, tab }: { surface: PluginSurfaceProps; tab?: PluginTab }) {
   const { t } = useSettingsTranslation();
@@ -586,7 +606,7 @@ function SettingsContent({ surface, tab }: { surface: PluginSurfaceProps; tab?: 
   const [editorVersion, setEditorVersion] = useState(0);
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [pending, setPending] = useState<string | null>();
+  const [pending, setPending] = useState<EditorAction>();
   const original = editing?.kind === 'existing' ? editing.connection : undefined;
   const current = original && (state.data?.find(({ id }) => id === original.id) ?? original);
 
@@ -612,19 +632,25 @@ function SettingsContent({ surface, tab }: { surface: PluginSurfaceProps; tab?: 
   }, [setModified, dirty]);
   useLayoutEffect(() => () => setModified?.(false), [setModified]);
 
-  function switchTo(id: string | null) {
-    if (id === null) {
-      const previousId = editing?.kind === 'new' ? editing.previousId : original?.id;
+  function switchEditor(action: EditorAction) {
+    const previousId = editing?.kind === 'new' ? editing.previousId : original?.id;
+    if (action.kind === 'new') {
       resetEditor({ kind: 'new', connection: createConnection(), previousId, revealHeader: true });
       return;
     }
-    const connection = state.data?.find((bot) => bot.id === id);
-    if (connection) resetEditor({ kind: 'existing', connection, revealHeader: true });
+    const source = state.data?.find((bot) => bot.id === action.id);
+    if (!source) return;
+    if (action.kind === 'select') {
+      resetEditor({ kind: 'existing', connection: source, revealHeader: true });
+      return;
+    }
+    const connection = copyConnection(source, t('copiedConnectionName', { name: source.name }));
+    resetEditor({ kind: 'new', connection, previousId, copied: true, revealHeader: true });
   }
-  function requestSwitch(id: string | null) {
-    if (busy || id === original?.id || id === '') return;
-    if (dirty) setPending(id);
-    else switchTo(id);
+  function requestSwitch(action: EditorAction) {
+    if (busy || (action.kind === 'select' && action.id === original?.id)) return;
+    if (dirty) setPending(action);
+    else switchEditor(action);
   }
   function cancel() {
     const previousId = editing?.kind === 'new' ? editing.previousId : original?.id;
@@ -650,6 +676,7 @@ function SettingsContent({ surface, tab }: { surface: PluginSurfaceProps; tab?: 
       connections={(state.data ?? []).map((bot) => ({
         value: bot.id,
         label: bot.name,
+        avatarUrl: bot.avatarUrl,
         status: [t(bot.channel), t(statusMessages[bot.status]), bot.needsRouteReview && t('reviewDestination')]
           .filter(Boolean).join(' · '),
         online: bot.status === 'online',
@@ -659,18 +686,20 @@ function SettingsContent({ surface, tab }: { surface: PluginSurfaceProps; tab?: 
       resourceStatus={state.error ? 'failed' : state.data ? 'ready' : 'loading'}
       confirmingSwitch={pending !== undefined}
       onRetry={state.refresh}
-      onSelect={requestSwitch}
-      onNew={() => requestSwitch(null)}
+      onSelect={(id) => requestSwitch({ kind: 'select', id })}
+      onCopy={(id) => requestSwitch({ kind: 'copy', id })}
+      onNew={() => requestSwitch({ kind: 'new' })}
       onKeepEditing={() => setPending(undefined)}
       onDiscard={() => {
         setPending(undefined);
-        if (pending !== undefined && !busy) switchTo(pending);
+        if (pending && !busy) switchEditor(pending);
       }}
     >
       {editing ? (
         <ConnectionEditor
           key={editorVersion}
           initial={editing.connection}
+          copied={editing.kind === 'new' && !!editing.copied}
           revision={original?.revision}
           current={current}
           initialPairing={editing.kind === 'existing' ? editing.pairing : undefined}
@@ -684,9 +713,7 @@ function SettingsContent({ surface, tab }: { surface: PluginSurfaceProps; tab?: 
           surface={surface}
         />
       ) : state.data?.length === 0 && (
-        <SettingsSection title={t('botConnections')}>
-          <SettingsCard><SettingsRow label={t('noConnections')} /></SettingsCard>
-        </SettingsSection>
+        <SettingsCard><SettingsRow label={t('noConnections')} /></SettingsCard>
       )}
     </ConnectionLayout>
   );

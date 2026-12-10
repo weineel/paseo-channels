@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ActionError, RouteReviewError } from './errors.ts';
 import { channelFields, credentialIdentity } from '../shared/channel-fields.ts';
-import { connection, type Connection, type PublicConnection, type Route } from '../shared/model.ts';
+import { connection, connectionAvatar, type Connection, type PublicConnection, type Route } from '../shared/model.ts';
 import type { Credentials, Incoming, ReplyReceipt, ReplyStage } from '../shared/channel.ts';
 import { progressView, type JobProgress } from './progress.ts';
 
@@ -56,6 +56,7 @@ type BotRow = {
   owner: string | null;
   hasCredentials: number;
   revision: string;
+  avatarUrl?: string | null;
   lastUnconfirmed?: number;
   needsRouteReview?: number;
 };
@@ -119,6 +120,7 @@ export class Store {
     this.db = new DatabaseSync(file);
     this.db.exec(`PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS bots (id TEXT PRIMARY KEY,revision TEXT NOT NULL,spec TEXT NOT NULL,owner TEXT,credentials TEXT, pair_hash TEXT,expires INTEGER);
+      CREATE TABLE IF NOT EXISTS avatars (bot TEXT PRIMARY KEY REFERENCES bots ON DELETE CASCADE,source TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS identities (bot TEXT PRIMARY KEY REFERENCES bots ON DELETE CASCADE,channel TEXT NOT NULL,remote TEXT NOT NULL,UNIQUE(channel,remote));
       CREATE TABLE IF NOT EXISTS discoveries (bot TEXT REFERENCES bots ON DELETE CASCADE,chat TEXT,sender TEXT,name TEXT,seen INTEGER,PRIMARY KEY(bot,chat,sender));
       CREATE TABLE IF NOT EXISTS recent_senders (bot TEXT NOT NULL REFERENCES bots ON DELETE CASCADE,sender TEXT NOT NULL,seen INTEGER NOT NULL,PRIMARY KEY(bot,sender));
@@ -175,11 +177,12 @@ export class Store {
       )
       .get(id) as BotRow | undefined;
   }
-  list(): PublicConnection[] {
+  list({ includeAvatars = false } = {}): PublicConnection[] {
     return (
       this.db
         .prepare(
           `SELECT spec,owner,revision,credentials IS NOT NULL AS hasCredentials,
+            ${includeAvatars ? '(SELECT source FROM avatars WHERE bot=bots.id) AS avatarUrl,' : ''}
             (SELECT last_at FROM reply_issues WHERE bot=bots.id) AS lastUnconfirmed,
             EXISTS (SELECT 1 FROM bindings JOIN route_issues ON binding_key=key WHERE bot=bots.id) AS needsRouteReview
           FROM bots ORDER BY rowid`,
@@ -190,6 +193,7 @@ export class Store {
       return {
         ...spec,
         revision: row.revision,
+        ...(row.avatarUrl && { avatarUrl: row.avatarUrl }),
         lastUnconfirmed: row.lastUnconfirmed ?? undefined,
         needsRouteReview: row.needsRouteReview ? true : undefined,
         owner: row.owner,
@@ -197,6 +201,21 @@ export class Store {
         status: spec.enabled ? 'connecting' : 'disabled',
       };
     });
+  }
+  avatar(id: string) {
+    const source = this.db.prepare('SELECT source FROM avatars WHERE bot=?').get(id)?.source;
+    return typeof source === 'string' ? source : undefined;
+  }
+  saveAvatar(id: string, source: string | null) {
+    if (source === null) {
+      this.db.prepare('DELETE FROM avatars WHERE bot=?').run(id);
+    } else {
+      if (!connectionAvatar.safeParse(source).success) return false;
+      this.db.prepare(`INSERT INTO avatars(bot,source) VALUES(?,?)
+        ON CONFLICT(bot) DO UPDATE SET source=excluded.source WHERE avatars.source<>excluded.source`)
+        .run(id, source);
+    }
+    return true;
   }
   credentials(id: string): Credentials | undefined {
     const raw = this.db.prepare('SELECT credentials FROM bots WHERE id=?').get(id)?.credentials;

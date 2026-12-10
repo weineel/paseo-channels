@@ -26,6 +26,43 @@ class StreamSocket extends EventTarget {
   }
 }
 
+test('钉钉只在已有群时为当前机器人读取头像，签名下载地址不进入界面', async (t) => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+yWioAAAAASUVORK5CYII=';
+  const requests: string[] = [];
+  let icon: string | null = 'https://static.dingtalk.com/media/fixture.png?signature=fixture-signature';
+  const transport = dingtalkAdapter(async (url, init) => {
+    const target = new URL(String(url));
+    requests.push(target.href);
+    const headers = new Headers(init?.headers);
+    if (target.pathname.endsWith('/accessToken')) return Response.json({ accessToken: 'fixture-token', expireIn: 3600 });
+    if (target.pathname.endsWith('/getBotListInGroup')) {
+      assert.equal(headers.get('x-acs-dingtalk-access-token'), 'fixture-token');
+      assert.deepEqual(JSON.parse(String(init?.body)), { openConversationId: 'group' });
+      return Response.json({ chatbotInstanceVOList: [
+        { robotCode: 'other-robot', downloadIconURL: 'https://static.dingtalk.com/media/wrong.png' },
+        { robotCode: 'current-robot', downloadIconURL: icon },
+      ] });
+    }
+    assert.equal(target.href, icon);
+    assert.equal(headers.has('x-acs-dingtalk-access-token'), false);
+    assert.equal(init?.redirect, 'error');
+    return new Response(new Uint8Array(Buffer.from(png, 'base64')), { headers: { 'content-type': 'image/png' } });
+  }).create({ clientId: 'fixture-client', clientSecret: 'fixture-secret' }, async () => {}, () => {});
+  t.after(() => transport.stop());
+
+  assert.equal(await transport.avatar!(), undefined);
+  assert.equal(requests.length, 0);
+  const ownGroup = { chatId: 'group', robotCode: 'current-robot' };
+  assert.equal(await transport.avatar!(ownGroup), 'data:image/png;base64,' + png);
+  assert.equal(requests.length, 3);
+  assert.equal(await transport.avatar!({ chatId: 'group' }), undefined);
+  icon = 'https://static.dingtalk.com.example.invalid/media/fixture.png';
+  assert.equal(await transport.avatar!(ownGroup), undefined);
+  assert.equal(requests.length, 5);
+  icon = null;
+  assert.equal(await transport.avatar!(ownGroup), null);
+});
+
 test('钉钉用已发布模板投放群聊和私聊进度，按实例更新三个变量并验证投放结果', async (t) => {
   const sends: { path: string; method: string; body: Record<string, unknown> }[] = [];
   let refuseDelivery = false;

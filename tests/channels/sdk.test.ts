@@ -50,7 +50,7 @@ test('Discord gateway binds the READY bot before messages, and a refused identit
         const message={t:'MESSAGE_CREATE',d:{id:'m',channel_id:'dm',author:{id:'user',username:'u'},mentions:[],content:'test'}};
         this.emit('raw',message);
         this.emit('raw',{t:'READY',d:{user:{id:'417'}}});
-        this.emit('clientReady',{user:{id:'417'}});
+        this.emit('clientReady',{user:{id:'417',avatarURL:()=> 'https://cdn.discordapp.com/avatars/417/fixture.png'}});
         this.emit('raw',message);
         this.emit('reconnecting');
         this.emit('resume');
@@ -71,7 +71,9 @@ test('Discord gateway binds the READY bot before messages, and a refused identit
       const t=discord.create({token:'fixture'}, async msg=>{seen.push(msg.text)},state=>states.push(state),id=>{
         seen.push(id); if (!accept) throw new Error('wrong identity');
       });
-      await t.start(); await t.stop();
+      await t.start();
+      assert.equal(await t.avatar(), accept ? 'https://cdn.discordapp.com/avatars/417/fixture.png' : undefined);
+      await t.stop();
       assert.deepEqual(seen,accept?['417','test','test']:['417']);
       assert.deepEqual(states,accept?['connecting','online','connecting','online']:['connecting','error']);
     }
@@ -82,7 +84,7 @@ test('Discord gateway binds the READY bot before messages, and a refused identit
   });
 });
 
-test('Feishu admits events across connections in callback order while names can resolve out of order', async (t) => {
+test('Feishu admits events across connections in callback order and refreshes avatars after reconnecting', async (t) => {
   const { execFileSync } = await import('node:child_process');
   const dir = mkdtempSync(join(tmpdir(), 'paseo-channel-feishu-order-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -96,8 +98,8 @@ test('Feishu admits events across connections in callback order while names can 
   writeFileSync(
     join(dep, 'index.js'),
     `
-    const sockets = new Map(), replies = [],
-      lookups = [];
+    const sockets = new Map(), reconnects = new Map(), replies = [],
+      lookups = [], avatarLookups = [];
     class Client {
       im = { v1: { message: { reply: async request => {
         replies.push(request);
@@ -106,9 +108,17 @@ test('Feishu admits events across connections in callback order while names can 
       constructor({ appId }) {
         this.id = appId;
       }
-      request({ url }) {
-        if (url.endsWith('/bot/v3/info'))
-          return Promise.resolve({ code: 0, bot: { open_id: this.id } });
+      request({ url, signal, timeout }) {
+        if (url.endsWith('/bot/v3/info')) {
+          if (signal) return new Promise((resolve) => {
+            const finish = (avatar, code = 0) => resolve({ code, bot: { open_id: this.id, avatar_url: avatar } });
+            avatarLookups.push({ finish, signal, timeout });
+          });
+          return Promise.resolve({ code: 0, bot: {
+            open_id: this.id,
+            avatar_url: this.id === 'A' ? 'https://s1-imfile.feishucdn.com/static-resource/v1/fixture' : null,
+          } });
+        }
         return new Promise((resolve) =>
           lookups.push({ url, finish: (name) => resolve({ data: { name } }) }),
         );
@@ -125,6 +135,10 @@ test('Feishu admits events across connections in callback order while names can 
       }
       start({ eventDispatcher }) {
         sockets.set(this.opts.appId, eventDispatcher['im.message.receive_v1']);
+        reconnects.set(this.opts.appId, () => {
+          this.opts.onReconnecting();
+          this.opts.onReconnected();
+        });
         this.opts.onReady();
       }
       close() {}
@@ -135,6 +149,8 @@ test('Feishu admits events across connections in callback order while names can 
       EventDispatcher,
       LoggerLevel: { fatal: 0 },
       sockets,
+      reconnects,
+      avatarLookups,
       lookups,
       replies,
     };
@@ -158,6 +174,26 @@ test('Feishu admits events across connections in callback order while names can 
     const a = connect('A'),
       b = connect('B');
     await Promise.all([a.start(), b.start()]);
+    assert.equal(await a.avatar(), 'https://s1-imfile.feishucdn.com/static-resource/v1/fixture');
+    assert.equal(await b.avatar(), null);
+    assert.equal(sdk.avatarLookups.length, 0);
+    const reconnect = sdk.reconnects.get('A');
+    reconnect();
+    const oldAvatar = a.avatar();
+    assert.ok(sdk.avatarLookups[0].timeout > 0 && sdk.avatarLookups[0].timeout <= 5000);
+    reconnect();
+    assert.equal(sdk.avatarLookups[0].signal.aborted, true);
+    const currentAvatar = a.avatar();
+    const updated = 'https://s1-imfile.feishucdn.com/static-resource/v1/new';
+    sdk.avatarLookups[1].finish(updated);
+    assert.equal(await currentAvatar, updated);
+    sdk.avatarLookups[0].finish('https://s1-imfile.feishucdn.com/static-resource/v1/old');
+    assert.equal(await oldAvatar, undefined);
+    reconnect();
+    const failedAvatar = a.avatar();
+    sdk.avatarLookups[2].finish(updated, 99991672);
+    assert.equal(await failedAvatar, undefined);
+    assert.equal(sdk.lookups.length, 0);
     function emit(bot, chat, id) {
       return sdk.sockets.get(bot)({
         app_id: bot,

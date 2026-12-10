@@ -87,10 +87,19 @@ const connectionError = z.object({
   codes: z.array(connectionErrorCode),
 });
 export type ConnectionError = z.infer<typeof connectionError>;
+export const connectionAvatar = z.union([
+  z.url({ protocol: /^https$/, abort: true }).refine((value) => {
+    const { username, password } = new URL(value);
+    return !username && !password;
+  }),
+  z.string().max(Math.ceil((256 * 1024) / 3) * 4 + 'data:image/jpeg;base64,'.length)
+    .regex(/^data:image\/(?:jpeg|png|gif|webp);base64,[A-Za-z0-9+/]+={0,2}$/),
+]);
 export const publicConnection = connection.extend({
   revision: z.string(),
   owner: z.string().nullable(),
   hasCredentials: z.boolean(),
+  avatarUrl: connectionAvatar.optional(),
   lastUnconfirmed: z.number().optional(),
   needsRouteReview: z.boolean().optional(),
   status: z.enum(['disabled', 'connecting', 'online', 'error']),
