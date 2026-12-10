@@ -13,7 +13,7 @@ const avatarRetryDelayMs = 30_000;
 
 const layoutStyles = `
   .paseo-channels-view { position: relative; container-type: inline-size; min-width: 0; }
-  .paseo-channels-view--workspace { flex: 1; height: 100%; min-height: 0; }
+  .paseo-channels-view--workspace { flex: 1; height: 100%; min-height: 0; container-type: size; }
   .paseo-channels-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .paseo-channels-view--workspace > .paseo-channels-layout {
     height: 100%; overflow-y: auto; align-content: start;
@@ -65,7 +65,7 @@ const layoutStyles = `
     background: var(--channels-surface-raised); color: var(--channels-foreground); font-size: 13px; font-weight: 600;
   }
   .paseo-channels-confirmation {
-    position: absolute; z-index: 2; display: grid; place-items: center; overflow: hidden;
+    position: absolute; z-index: 3; display: grid; place-items: center; overflow: hidden;
     box-sizing: border-box; padding: 12px; background: rgb(0 0 0 / 48%);
   }
   .paseo-channels-dialog {
@@ -82,6 +82,18 @@ const layoutStyles = `
   .paseo-channels-dialog button:last-child { color: var(--channels-danger); }
   .paseo-channels-choice button:focus-visible, .paseo-channels-new:focus-visible,
   .paseo-channels-dialog button:focus-visible { outline: 2px solid var(--channels-focus); outline-offset: -2px; }
+
+  @container (width < ${wideLayoutMinWidth}px) {
+    .paseo-channels-controls {
+      position: sticky; top: 0; z-index: 2; box-sizing: border-box;
+      max-height: clamp(112px, 45dvh, 360px); background: var(--channels-surface);
+    }
+    .paseo-channels-view--workspace .paseo-channels-controls { max-height: clamp(112px, 45cqh, 360px); }
+    .paseo-channels-choices { min-height: 0; overflow-y: auto; }
+    .paseo-channels-new { flex-shrink: 0; }
+    .paseo-channels-pane section { scroll-margin-block-start: calc(var(--channels-controls-height, 0px) + 8px); }
+    .paseo-channels-pairing { scroll-margin-block-end: 64px; }
+  }
 
   @container (min-width: ${wideLayoutMinWidth}px) {
     .paseo-channels-layout { grid-template-columns: minmax(170px, 220px) minmax(0, 1fr); gap: 16px; }
@@ -301,7 +313,20 @@ function WebConnectionLayout({
   const { t } = useSettingsTranslation();
   const { colors } = surface.theme;
   const region = useRef<HTMLDivElement>(null);
+  const controls = useRef<HTMLElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const view = region.current;
+    const tabs = controls.current;
+    if (!view || !tabs) return;
+
+    // Keep the form title below the sticky rows when opening a new or copied connection.
+    const update = () => view.style.setProperty('--channels-controls-height', `${tabs.offsetHeight}px`);
+    update();
+    const resize = new ResizeObserver(update);
+    resize.observe(tabs);
+    return () => resize.disconnect();
+  }, []);
   const palette = {
     '--channels-border': colors.border,
     '--channels-surface': colors.surface0,
@@ -322,7 +347,7 @@ function WebConnectionLayout({
     >
       <style>{layoutStyles}</style>
       <div className="paseo-channels-layout" inert={confirmingSwitch}>
-        <aside className="paseo-channels-controls" aria-label={t('botConnections')}>
+        <aside ref={controls} className="paseo-channels-controls" aria-label={t('botConnections')}>
           <div className="paseo-channels-choices">
             {connections.map(({ value, label, status, online, avatarUrl }) => {
               const selected = value === selectedId;
@@ -525,15 +550,18 @@ function NativeConnectionLayout({
     </View>
   );
   const content = (
-    <View style={{ flexDirection: wide ? 'row' : 'column', flex: workspace && wide ? 1 : undefined, gap: wide ? 16 : 12 }}>
+    <View style={{ flexDirection: wide ? 'row' : 'column', flex: workspace ? 1 : undefined, gap: wide ? 16 : 12 }}>
       <View style={{
         gap: 8, padding: controlsPadding,
         width: wide ? '28%' : undefined, minWidth: wide ? 170 : undefined, maxWidth: wide ? 220 : undefined,
+        maxHeight: workspace && !wide ? '45%' : undefined,
         alignSelf: wide && !workspace ? 'flex-start' : 'stretch',
         borderWidth: wide ? 1 : 0, borderColor: colors.border, borderRadius: 8,
       }}>
         {wide ? (
           <ScrollView style={workspace ? { flex: 1 } : { maxHeight: 420 }}>{choices}</ScrollView>
+        ) : workspace ? (
+          <ScrollView style={{ flexGrow: 0, flexShrink: 1 }}>{choices}</ScrollView>
         ) : choices}
         <Pressable
           accessibilityRole="button"
@@ -554,8 +582,7 @@ function NativeConnectionLayout({
       </View>
       {workspace ? (
         <ScrollView
-          scrollEnabled={wide}
-          style={wide ? { flex: 1, minWidth: 0 } : { flexGrow: 0, flexShrink: 0 }}
+          style={{ flex: 1, minWidth: 0 }}
           contentContainerStyle={{ paddingHorizontal: 12, paddingTop: 12, paddingBottom: 12 }}
         >
           {children}
@@ -572,11 +599,7 @@ function NativeConnectionLayout({
       onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)}
       style={{ flex: workspace ? 1 : undefined }}
     >
-      {workspace ? (
-        <ScrollView style={{ flex: 1 }} scrollEnabled={!wide} contentContainerStyle={wide ? { flex: 1 } : undefined}>
-          {content}
-        </ScrollView>
-      ) : content}
+      {content}
       {confirmingSwitch && (
         <NativeSwitchConfirmation panel={panel} colors={colors} onKeepEditing={onKeepEditing} onDiscard={onDiscard} />
       )}

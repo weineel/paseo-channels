@@ -193,23 +193,29 @@ function Pairing({
   );
 }
 
+type RevealConnection = 'header' | 'pairing';
+
 function ConnectionSection({
   title,
   status,
-  revealHeader,
+  reveal,
   surface,
   children,
 }: {
   title: string;
   status?: string;
-  revealHeader?: boolean;
+  reveal?: RevealConnection;
   surface: PluginSurfaceProps;
   children: ReactNode;
 }) {
   const section = useRef<HTMLElement>(null);
   useEffect(() => {
-    if (revealHeader) section.current?.scrollIntoView({ block: 'start' });
-  }, [revealHeader]);
+    if (!reveal || !section.current) return;
+    section.current.scrollIntoView({ block: 'start' });
+    if (reveal === 'pairing') {
+      section.current.querySelector('.paseo-channels-pairing')?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [reveal]);
   if (surface.layout.platform !== 'web') {
     return (
       <SettingsSection title={title}>
@@ -247,7 +253,7 @@ function ConnectionEditor({
   current,
   revision,
   initialPairing,
-  revealHeader,
+  reveal,
   busy,
   setBusy,
   onCancel,
@@ -261,7 +267,7 @@ function ConnectionEditor({
   current?: PublicConnection;
   revision?: string;
   initialPairing?: Promise<PairingResult>;
-  revealHeader?: boolean;
+  reveal?: RevealConnection;
   busy: boolean;
   setBusy(busy: boolean): void;
   onCancel(): void;
@@ -419,12 +425,21 @@ function ConnectionEditor({
     }
   }
 
+  const pairingControls = (
+    <Pairing
+      bot={current}
+      hint={pairingHint}
+      disabled={busy || pairUnavailable}
+      result={pairing}
+      onGenerate={() => void submit('pair')}
+    />
+  );
   const fields = (
     <>
       <ConnectionSection
         title={current ? current.name : t('newBotConnection')}
         status={current && `${t(current.channel)} · ${t(statusMessages[current.status])}`}
-        revealHeader={revealHeader}
+        reveal={reveal}
         surface={surface}
       >
         <SettingsCard>
@@ -479,13 +494,9 @@ function ConnectionEditor({
               onPress={() => void requestFeishuPermissions()}
             />
           )}
-          <Pairing
-            bot={current}
-            hint={pairingHint}
-            disabled={busy || pairUnavailable}
-            result={pairing}
-            onGenerate={() => void submit('pair')}
-          />
+          {reveal === 'pairing' && canPair && !current?.owner && surface.layout.platform === 'web' ? (
+            <div className="paseo-channels-pairing">{pairingControls}</div>
+          ) : pairingControls}
         </SettingsCard>
       </ConnectionSection>
       <FeedbackSettings
@@ -590,7 +601,7 @@ function ConnectionEditor({
 type Editing = (
   | { kind: 'new'; connection: Connection; previousId?: string; copied?: true }
   | { kind: 'existing'; connection: PublicConnection; pairing?: Promise<PairingResult> }
-) & { revealHeader?: boolean };
+) & { reveal?: RevealConnection };
 
 type EditorAction = { kind: 'new' } | { kind: 'select' | 'copy'; id: string };
 
@@ -635,17 +646,17 @@ function SettingsContent({ surface, tab }: { surface: PluginSurfaceProps; tab?: 
   function switchEditor(action: EditorAction) {
     const previousId = editing?.kind === 'new' ? editing.previousId : original?.id;
     if (action.kind === 'new') {
-      resetEditor({ kind: 'new', connection: createConnection(), previousId, revealHeader: true });
+      resetEditor({ kind: 'new', connection: createConnection(), previousId, reveal: 'header' });
       return;
     }
     const source = state.data?.find((bot) => bot.id === action.id);
     if (!source) return;
     if (action.kind === 'select') {
-      resetEditor({ kind: 'existing', connection: source, revealHeader: true });
+      resetEditor({ kind: 'existing', connection: source });
       return;
     }
     const connection = copyConnection(source, t('copiedConnectionName', { name: source.name }));
-    resetEditor({ kind: 'new', connection, previousId, copied: true, revealHeader: true });
+    resetEditor({ kind: 'new', connection, previousId, copied: true, reveal: 'header' });
   }
   function requestSwitch(action: EditorAction) {
     if (busy || (action.kind === 'select' && action.id === original?.id)) return;
@@ -657,13 +668,13 @@ function SettingsContent({ surface, tab }: { surface: PluginSurfaceProps; tab?: 
     const previous = state.data
       ? state.data.find(({ id }) => id === previousId) ?? state.data[0]
       : current;
-    resetEditor(previous ? { kind: 'existing', connection: previous, revealHeader: editing?.kind === 'new' } : undefined);
+    resetEditor(previous ? { kind: 'existing', connection: previous, reveal: editing?.kind === 'new' ? 'header' : undefined } : undefined);
   }
   function saved(connection: PublicConnection, pairing?: Promise<PairingResult>) {
     state.updateData((connections = []) => connections.some(({ id }) => id === connection.id)
       ? connections.map((bot) => bot.id === connection.id ? connection : bot)
       : [...connections, connection]);
-    resetEditor({ kind: 'existing', connection, pairing, revealHeader: editing?.kind === 'new' });
+    resetEditor({ kind: 'existing', connection, pairing, reveal: editing?.kind === 'new' ? 'pairing' : undefined });
   }
   function removed() {
     state.updateData((connections = []) => connections.filter(({ id }) => id !== original?.id));
@@ -703,7 +714,7 @@ function SettingsContent({ surface, tab }: { surface: PluginSurfaceProps; tab?: 
           revision={original?.revision}
           current={current}
           initialPairing={editing.kind === 'existing' ? editing.pairing : undefined}
-          revealHeader={editing.revealHeader}
+          reveal={editing.reveal}
           busy={busy}
           setBusy={setBusy}
           onCancel={cancel}

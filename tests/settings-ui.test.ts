@@ -246,6 +246,81 @@ test('the narrow connection tabs wrap and keep the same avatars, statuses and ac
   }
 });
 
+test('selecting an existing connection keeps the scroll position in narrow layouts', async () => {
+  const browser = await chromium.launch();
+  try {
+    for (const surface of ['workspace', 'settings'] as const) {
+      const page = await openSettings(browser, 'connection-tabs', 'zh-CN', {
+        surface,
+        hostDetails: surface === 'settings',
+        viewport: { width: 390, height: 620 },
+      });
+      const scroller = surface === 'workspace'
+        ? page.locator('.paseo-channels-layout')
+        : page.getByTestId('settings-detail-scroll-body');
+      const name = page.getByRole('textbox', { name: '连接名称', exact: true });
+      const next = page.getByRole('button', { name: 'Telegram support assistant', exact: true });
+      await expect(name).toHaveValue('研发项目的飞书机器人');
+      const scrollTop = await scroller.evaluate((element) => {
+        element.scrollTop = 30;
+        return element.scrollTop;
+      });
+      assert.equal(scrollTop, 30);
+      await expect(next).toBeInViewport({ ratio: 1 });
+
+      await next.click();
+      await expect(name).toHaveValue('Telegram support assistant');
+      await expect(next).toBeInViewport({ ratio: 1 });
+      assert.equal(await scroller.evaluate((element) => element.scrollTop), scrollTop, surface);
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
+test('narrow connection tabs and New connection stay at the top while the form scrolls', async () => {
+  const browser = await chromium.launch();
+  try {
+    for (const surface of ['workspace', 'settings'] as const) {
+      const page = await openSettings(browser, 'connection-tabs', 'zh-CN', {
+        surface,
+        hostDetails: surface === 'settings',
+        viewport: { width: 320, height: 420 },
+      });
+      const scroller = surface === 'workspace'
+        ? page.locator('.paseo-channels-layout')
+        : page.getByTestId('settings-detail-scroll-body');
+      const navigation = page.getByRole('complementary', { name: '机器人连接' });
+      const form = page.getByRole('heading', { name: '研发项目的飞书机器人', exact: true });
+      const add = navigation.getByRole('button', { name: '新建连接', exact: true });
+      const last = navigation.getByRole('button', { name: 'Telegram support assistant', exact: true });
+      const top = (element: Locator) => element.evaluate((node) => node.getBoundingClientRect().top);
+      const scrollForm = (where: number) => scroller.evaluate((node, offset) => { node.scrollTop = offset; }, where);
+      await expect(form).toBeAttached();
+      await scrollForm(100);
+      const formTop = await top(form);
+      await scrollForm(350);
+      assert.equal(await top(navigation), await top(scroller), surface);
+      assert.ok(await top(form) < formTop, surface);
+      await expect(add).toBeInViewport({ ratio: 1 });
+
+      // The full list is still reachable when the header is capped in a short viewport.
+      await last.scrollIntoViewIfNeeded();
+      await expect(last).toBeInViewport({ ratio: 1 });
+      assert.equal(await scroller.evaluate((node) => node.scrollTop), 350, surface);
+      await add.click();
+      const draftTitle = page.getByRole('heading', { name: '新建机器人连接', exact: true });
+      await expect(draftTitle).toBeInViewport({ ratio: 1 });
+      const headerBottom = await navigation.evaluate((node) => node.getBoundingClientRect().bottom);
+      assert.ok(await top(draftTitle) >= headerBottom, surface);
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
 test('an avatar stays visible through a failed replacement and retries while online', async () => {
   const browser = await chromium.launch();
   let failReplacement = () => {};
