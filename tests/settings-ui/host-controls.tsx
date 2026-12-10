@@ -1,6 +1,8 @@
 import type { AriaRole, ComponentProps, CSSProperties, ReactNode } from 'react';
 import type * as ui from '@getpaseo/plugin/client/ui';
 
+export const Keyboard = { dismiss() {} };
+
 type NativeStyle = CSSProperties & {
   paddingHorizontal?: CSSProperties['padding'];
   paddingVertical?: CSSProperties['padding'];
@@ -38,6 +40,14 @@ export function View({ children, style, role, accessibilityLabel }: NativeProps)
   );
 }
 
+export function ScrollView({ children, style, role, accessibilityLabel }: NativeProps) {
+  return (
+    <div role={role} aria-label={accessibilityLabel} style={{ overflow: 'auto', ...nativeStyle(style) }}>
+      {children}
+    </div>
+  );
+}
+
 export function Text({ children, style }: NativeProps) {
   return <span style={nativeStyle(style)}>{children}</span>;
 }
@@ -48,12 +58,20 @@ export function Pressable({
   onPress,
   accessibilityLabel,
   accessibilityHint,
-}: NativeProps & { onPress(): void }) {
+  accessibilityState,
+  disabled,
+}: NativeProps & {
+  onPress(): void;
+  accessibilityState?: { selected?: boolean; disabled?: boolean };
+  disabled?: boolean;
+}) {
   return (
     <button
       type="button"
       aria-label={accessibilityLabel}
       aria-description={accessibilityHint}
+      aria-selected={accessibilityState?.selected}
+      disabled={disabled ?? accessibilityState?.disabled}
       onClick={onPress}
       style={{ display: 'flex', flexDirection: 'column', ...nativeStyle(style) }}
     >

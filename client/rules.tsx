@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { useRpc, type PluginSurfaceProps } from '@getpaseo/plugin/client';
 import {
@@ -10,9 +10,9 @@ import {
   SettingsSelect,
   SettingsSwitch,
 } from '@getpaseo/plugin/client/ui';
-import type { Catalog, Connection, Route } from '../shared/model.ts';
+import { route as routeSchema, type Catalog, type Connection, type Route } from '../shared/model.ts';
 import { discoveriesRpc, recentSendersRpc } from '../shared/rpc.ts';
-import { newRoute } from './form.ts';
+import { connectionChanged, newRoute } from './form.ts';
 import { useSettingsTranslation } from './i18n.ts';
 import { useResource } from './resources.ts';
 import { Picker, RouteFields } from './routes.tsx';
@@ -20,6 +20,17 @@ import { Picker, RouteFields } from './routes.tsx';
 type Group = Connection['groups'][number];
 type Direct = Connection['dmOverrides'][number];
 type Rule = { tag: 'group'; index: number; group: Group } | { tag: 'dm'; index: number; direct: Direct };
+
+function withRule(connection: Connection, rule: Rule, remove = false): Connection {
+  if (rule.tag === 'group') {
+    const groups = [...connection.groups];
+    groups.splice(rule.index, 1, ...(remove ? [] : [rule.group]));
+    return { ...connection, groups };
+  }
+  const dmOverrides = [...connection.dmOverrides];
+  dmOverrides.splice(rule.index, 1, ...(remove ? [] : [rule.direct]));
+  return { ...connection, dmOverrides };
+}
 
 function splitIds(text: string) {
   return [...new Set(text.split(/[\s,，]+/).filter(Boolean))];
@@ -78,6 +89,7 @@ export function Rules({
   owner,
   update,
   onEditing,
+  onDraftChange,
 }: {
   connection: Connection;
   catalog?: Catalog;
@@ -86,11 +98,12 @@ export function Rules({
   owner?: string | null;
   update(value: Connection): void;
   onEditing(editing: boolean): void;
+  onDraftChange?(changed: boolean): void;
 }) {
   const { t } = useSettingsTranslation();
-  const [rule, setRule] = useState<Rule>();
+  const [editor, setEditor] = useState<{ initial: Rule; draft: Rule }>();
+  const rule = editor?.draft;
   const [inputVersion, setInputVersion] = useState(0);
-  const [error, setError] = useState<'chooseOrEnterGroupId' | 'enterSenderId'>();
   const discover = useRpc(discoveriesRpc);
   const load = useCallback(
     () => discover({ id: connection.id, includeConfigured: true }),
@@ -102,39 +115,24 @@ export function Rules({
   for (const { chatId, name } of observations.data ?? []) {
     if (name && name !== chatId && !chatNames.has(chatId)) chatNames.set(chatId, name);
   }
+  const changed = editor !== undefined && editor.initial !== editor.draft && connectionChanged(
+    withRule(connection, editor.initial),
+    withRule(connection, editor.draft),
+    {},
+  );
+  useEffect(() => {
+    onDraftChange?.(changed);
+    return () => onDraftChange?.(false);
+  }, [changed, onDraftChange]);
+
   function open(next?: Rule) {
-    setRule(next);
-    setError(undefined);
+    setEditor(next && { initial: next, draft: next });
     setInputVersion((value) => value + 1);
     onEditing(!!next);
     if (next?.tag === 'group' && hasConfiguredGroups && saved) observations.refresh();
   }
-  function apply(remove = false) {
-    if (!rule) return;
-    if (rule.tag === 'group') {
-      const groups = [...connection.groups];
-      if (remove) groups.splice(rule.index, 1);
-      else {
-        if (!rule.group.chatId.trim()) {
-          setError('chooseOrEnterGroupId');
-          return;
-        }
-        groups.splice(rule.index, 1, rule.group);
-      }
-      update({ ...connection, groups });
-    } else {
-      const dmOverrides = [...connection.dmOverrides];
-      if (remove) dmOverrides.splice(rule.index, 1);
-      else {
-        if (!rule.direct.senderId.trim()) {
-          setError('enterSenderId');
-          return;
-        }
-        dmOverrides.splice(rule.index, 1, rule.direct);
-      }
-      update({ ...connection, dmOverrides });
-    }
-    open();
+  function setRule(draft: Rule) {
+    setEditor((state) => state && { ...state, draft });
   }
   if (!rule)
     return (
@@ -193,6 +191,9 @@ export function Rules({
   const selectedRoute =
     rule.tag === 'group' ? (rule.group.route ?? connection.route) : rule.direct.route;
   const directSender = rule.tag === 'dm' ? rule.direct.senderId.trim() : '';
+  const ruleId = rule.tag === 'group' ? rule.group.chatId.trim() : directSender;
+  const ruleRoute = rule.tag === 'group' ? rule.group.route : rule.direct.route;
+  const canApply = changed && !!ruleId && (!ruleRoute || routeSchema.safeParse(ruleRoute).success);
   const showHistoryWarning = connection.channel === 'feishu' && Boolean(
     directSender && directSender !== owner && selectedRoute?.kind === 'agent' && selectedRoute.agentId,
   );
@@ -213,6 +214,12 @@ export function Rules({
   const setGroup = (partial: Partial<Group>) => {
     if (rule.tag === 'group') setRule({ ...rule, group: { ...rule.group, ...partial } });
   };
+  function apply(remove = false) {
+    if (!rule || (!remove && !canApply)) return;
+    update(withRule(connection, rule, remove));
+    open();
+  }
+
   const blocklist = rule.tag === 'group' && rule.group.accessMode === 'blocklist';
   const { colors } = surface.theme;
   const actions = [
@@ -223,7 +230,7 @@ export function Rules({
       onPress: () => apply(true),
     }] : []),
     { label: t('cancel'), hint: t('discardRule'), tone: 'neutral', onPress: () => open() },
-    { label: t('applyRule'), hint: t('applyRuleHint'), tone: 'primary', onPress: () => apply() },
+    { label: t('applyRule'), hint: t('applyRuleHint'), tone: 'primary', onPress: () => apply(), disabled: !canApply },
   ];
   return (
     <SettingsSection title={rule.tag === 'group' ? t('editGroup') : t('editDirectMessage')}>
@@ -331,7 +338,9 @@ export function Rules({
             {showHistoryWarning && <SettingsRow label={t('directChatHistoryWarning')} />}
           </>
         )}
-        {error && <SettingsRow label={t(error)} />}
+        {changed && !ruleId && (
+          <SettingsRow label={t(rule.tag === 'group' ? 'chooseOrEnterGroupId' : 'enterSenderId')} />
+        )}
         <View
           role="group"
           accessibilityLabel={t('ruleActions')}
@@ -345,13 +354,16 @@ export function Rules({
             borderTopColor: colors.border,
           }}
         >
-          {actions.map(({ label, hint, tone, onPress }) => (
+          {actions.map(({ label, hint, tone, onPress, disabled }) => (
             <Pressable
               key={tone}
               accessibilityRole="button"
               accessibilityHint={hint}
+              disabled={disabled}
+              accessibilityState={{ disabled }}
               onPress={onPress}
               style={{
+                opacity: disabled ? 0.55 : 1,
                 minHeight: surface.layout.platform === 'web' ? 36 : 44,
                 flexShrink: 1,
                 justifyContent: 'center',

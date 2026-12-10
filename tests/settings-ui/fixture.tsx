@@ -4,8 +4,12 @@ import {
   PluginTranslationProvider,
   PluginTranslationRuntime,
 } from '../../node_modules/@getpaseo/plugin/dist/client/translations.js';
-import type { PluginSurfaceProps } from '@getpaseo/plugin/client';
-import { ChannelSettings } from '../../client/settings.tsx';
+import type {
+  PluginClientContext,
+  PluginSurfaceProps,
+  PluginWorkspacePanelProps,
+} from '@getpaseo/plugin/client';
+import contribute from '../../index.client.tsx';
 import { connection, type Catalog, type PublicConnection } from '../../shared/model.ts';
 import { discoveriesRpc, feishuPermissionRpc, ownerNameRpc, pairRpc, recentSendersRpc, saveRpc, removeRpc } from '../../shared/rpc.ts';
 import { feishuPermissionUrl } from '../../shared/feishu-permissions.ts';
@@ -23,7 +27,7 @@ const translations = new PluginTranslationRuntime({
 });
 const surface: PluginSurfaceProps = {
   host: { id: 'host', label: 'Test host' },
-  layout: { platform: 'web', compact: true },
+  layout: { platform: 'web', compact: window.innerWidth < 600 },
   theme: {
     colors: {
       surface0: '#ffffff',
@@ -55,15 +59,15 @@ if (fixture === 'connection-error') {
     connectionError: { stage: 'sdk', codes: ['MODULE_NOT_FOUND'] },
   });
 }
-if (fixture === 'legacy-feishu' || fixture === 'route-review') {
+if (fixture === 'legacy-feishu' || fixture === 'route-review' || fixture === 'two-connections') {
   rows.set('legacy', {
     id: 'legacy',
     channel: 'feishu',
     name: '已有的飞书机器人',
     enabled: false,
-    groups: fixture === 'legacy-feishu'
-      ? [{ chatId: 'oc_test', members: ['ou_saved'], separateThreads: false }]
-      : [],
+    groups: fixture === 'route-review'
+      ? []
+      : [{ chatId: 'oc_test', members: ['ou_saved'], separateThreads: false }],
     dmOverrides: [],
     revision: 'legacy',
     owner: null,
@@ -73,6 +77,20 @@ if (fixture === 'legacy-feishu' || fixture === 'route-review') {
       route: { kind: 'workspace', workspaceId: 'archived', launch: { kind: 'profile', profileId: 'qa' } },
       needsRouteReview: true,
     }),
+  });
+}
+if (fixture === 'two-connections') {
+  rows.set('second', {
+    id: 'second',
+    channel: 'discord',
+    name: '备用 Discord',
+    enabled: false,
+    groups: [],
+    dmOverrides: [],
+    revision: 'second',
+    owner: null,
+    hasCredentials: false,
+    status: 'disabled',
   });
 }
 if (fixture === 'group-names') {
@@ -153,6 +171,7 @@ async function invoke(method: string, input: unknown) {
       return [{ chatId: 'oc_test', senderId: 'ou_test', name: '测试群' }];
     }
     case 'connections.list':
+      if (root.dataset.listUnavailable === 'true') throw new Error('Connection list temporarily unavailable');
       return [...rows.values()];
     case ownerNameRpc.name: {
       const { id } = ownerNameRpc.input.parse(input);
@@ -221,6 +240,14 @@ async function invoke(method: string, input: unknown) {
         rejectNextPair = false;
         throw new Error('模拟配对失败');
       }
+      if (root.dataset.pairPaused === 'true') await new Promise<void>((resolve) => {
+        const observer = new MutationObserver(() => {
+          if (root.dataset.pairPaused === 'true') return;
+          observer.disconnect();
+          resolve();
+        });
+        observer.observe(root, { attributes: true, attributeFilter: ['data-pair-paused'] });
+      });
       return { code: '12345678', expiresAt: Date.now() + 60_000 };
     }
     case 'connections.remove': {
@@ -232,6 +259,46 @@ async function invoke(method: string, input: unknown) {
       throw new Error('Unknown method');
   }
 }
+const settingsScreens = new Map<string, Parameters<PluginClientContext['addSettingsScreen']>[0]>();
+const workspacePanels = new Map<string, Parameters<PluginClientContext['addWorkspacePanel']>[0]>();
+const host: Pick<PluginClientContext, 'addSettingsScreen' | 'addWorkspacePanel'> = {
+  addSettingsScreen(screen) {
+    settingsScreens.set(screen.id, screen);
+    return () => { settingsScreens.delete(screen.id); };
+  },
+  addWorkspacePanel(panel) {
+    workspacePanels.set(panel.id, panel);
+    return () => { workspacePanels.delete(panel.id); };
+  },
+};
+contribute(host as PluginClientContext);
+
+function renderSurface() {
+  if (root.dataset.surface !== 'workspace') {
+    const settings = settingsScreens.get('settings');
+    if (!settings) throw new Error('The Paseo Channels settings screen is unavailable');
+    return <settings.Component {...surface} />;
+  }
+  const panel = workspacePanels.get('channels');
+  if (!panel || panel.context === 'agent' || !panel.locations?.includes('workspace') || !panel.locations.includes('explorer')) {
+    throw new Error('The Paseo Channels panel must be available in the workspace and Explorer');
+  }
+  const props: PluginWorkspacePanelProps = {
+    ...surface,
+    context: 'workspace',
+    workspaceId: 'w',
+    revision: 0,
+    params: {},
+    tab: {
+      id: 'channels-tab',
+      setModified(modified) { root.dataset.modified = String(modified); },
+      state: undefined,
+      setState() { throw new Error('Connection drafts must not be written to restored tab state'); },
+    },
+  };
+  return <panel.Component {...props} />;
+}
+
 createRoot(root).render(
   <PluginRpcProvider
     invoke={invoke}
@@ -240,7 +307,7 @@ createRoot(root).render(
     }}
   >
     <PluginTranslationProvider runtime={translations}>
-      <ChannelSettings {...surface} />
+      {renderSurface()}
     </PluginTranslationProvider>
   </PluginRpcProvider>,
 );

@@ -10,23 +10,17 @@ type Action = {
   tone?: 'primary' | 'danger';
 };
 
-// Paseo wraps plugin settings in a display: contents error boundary on desktop and compact Web.
-// Flatten the one remaining wrapper so the footer shares the Details section's flex column.
-const footerPlacement = `
-  [style*="display: contents"] > div:has(> [data-paseo-channel-actions]) {
-    display: contents;
-  }
-`;
-
 export function ConnectionActions({
   surface,
   busy,
   editingRule,
   existing,
+  changed,
+  dirty,
   confirmingRemoval,
   setConfirmingRemoval,
   error,
-  onBack,
+  onCancel,
   onSave,
   onRemove,
 }: {
@@ -34,10 +28,12 @@ export function ConnectionActions({
   busy: boolean;
   editingRule: boolean;
   existing: boolean;
+  changed: boolean;
+  dirty: boolean;
   confirmingRemoval: boolean;
   setConfirmingRemoval(value: boolean): void;
   error?: string;
-  onBack(): void;
+  onCancel(): void;
   onSave(): void;
   onRemove(): void;
 }) {
@@ -65,11 +61,13 @@ export function ConnectionActions({
               },
             ]
           : []),
-        { title: t('returnToList'), description: t('discardChanges'), onPress: onBack },
+        ...(!editingRule && (!existing || dirty)
+          ? [{ title: t('cancel'), description: t('discardChanges'), onPress: onCancel }]
+          : []),
         {
           title: t('saveConnection'),
           description: ruleHint ?? t('applySettings'),
-          disabled: editingRule,
+          disabled: editingRule || !changed,
           tone: 'primary',
           onPress: onSave,
         },
@@ -103,7 +101,6 @@ export function ConnectionActions({
         position: 'sticky',
         bottom: 0,
         zIndex: 1,
-        order: 1,
         flexShrink: 0,
         marginTop: 8,
         padding: '8px 12px',
@@ -113,10 +110,9 @@ export function ConnectionActions({
         fontSize: 13,
       }}
     >
-      <style>{footerPlacement}</style>
       {hint && <div style={{ color: colors.foregroundMuted, marginBottom: 6 }}>{hint}</div>}
       {error && <div role="alert" style={{ color: colors.statusDanger, marginBottom: 6 }}>{error}</div>}
-      <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 8 }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'flex-end', alignItems: 'center', gap: 8 }}>
         {actions.map(({ title, tone, onPress, disabled: unavailable }) => {
           const disabled = busy || unavailable;
           const primary = tone === 'primary';

@@ -1,6 +1,13 @@
 import type { Channel, Credentials } from '../shared/channel.ts';
 import { channelFields } from '../shared/channel-fields.ts';
-import type { Connection, Launch, Route } from '../shared/model.ts';
+import {
+  defaultFeedbackSettings,
+  defaultFeishuReceiptEmoji,
+  defaultFeishuReceiptFeedback,
+  type Connection,
+  type Launch,
+  type Route,
+} from '../shared/model.ts';
 import { SettingsError } from './i18n.ts';
 
 export function readCredentials(
@@ -33,16 +40,21 @@ export function newRoute(kind: Route['kind']): Route {
 }
 
 export function normalizeConnection(value: Connection): Connection {
-  if (!value.name.trim()) throw new SettingsError((t) => t('enterConnectionName'));
-  if (value.groups.some((group) => !group.chatId.trim()))
+  const normalized = normalizeConnectionFields(value);
+  if (!normalized.name) throw new SettingsError((t) => t('enterConnectionName'));
+  if (normalized.groups.some((group) => !group.chatId))
     throw new SettingsError((t) => t('enterEveryGroupId'));
-  if (value.dmOverrides.some((dm) => !dm.senderId.trim()))
+  if (normalized.dmOverrides.some((dm) => !dm.senderId))
     throw new SettingsError((t) => t('enterEverySenderId'));
-  const groupIds = value.groups.map((group) => group.chatId.trim());
-  const dmIds = value.dmOverrides.map((dm) => dm.senderId.trim());
+  const groupIds = normalized.groups.map((group) => group.chatId);
+  const dmIds = normalized.dmOverrides.map((dm) => dm.senderId);
   if (new Set(groupIds).size !== groupIds.length || new Set(dmIds).size !== dmIds.length) {
     throw new SettingsError((t) => t('duplicateRule'));
   }
+  return normalized;
+}
+
+function normalizeConnectionFields(value: Connection): Connection {
   return {
     id: value.id,
     channel: value.channel,
@@ -74,4 +86,39 @@ export function normalizeConnection(value: Connection): Connection {
     })),
     dmOverrides: value.dmOverrides.map((dm) => ({ ...dm, senderId: dm.senderId.trim() })),
   };
+}
+
+function comparableConnection(value: Connection) {
+  const normalized = normalizeConnectionFields(value);
+  // Older connections can omit fields whose values the editor displays as defaults.
+  return {
+    ...normalized,
+    progressEnabled: normalized.progressEnabled ?? defaultFeedbackSettings.progressEnabled,
+    answerPlacement: normalized.answerPlacement ?? defaultFeedbackSettings.answerPlacement,
+    progressDetail: normalized.progressDetail ?? defaultFeedbackSettings.progressDetail,
+    ...(normalized.channel === 'feishu' && {
+      receiptFeedback: normalized.receiptFeedback ?? defaultFeishuReceiptFeedback,
+      receiptEmoji: normalized.receiptEmoji ?? defaultFeishuReceiptEmoji,
+      removeStartReceipt: normalized.removeStartReceipt ?? defaultFeedbackSettings.removeStartReceipt,
+      completionReaction: normalized.completionReaction ?? defaultFeedbackSettings.completionReaction,
+    }),
+    groups: normalized.groups.map((group) => ({
+      ...group,
+      accessMode: group.accessMode ?? 'allowlist',
+      members: [...group.members].sort(),
+    })),
+  };
+}
+
+function serializeSettings(value: Connection) {
+  return JSON.stringify(comparableConnection(value), (_key, item: unknown) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+    const settings = item as Record<string, unknown>;
+    return Object.fromEntries(Object.keys(settings).sort().map((key) => [key, settings[key]]));
+  });
+}
+
+export function connectionChanged(initial: Connection, draft: Connection, credentials: Credentials) {
+  const hasCredentialChanges = channelFields[draft.channel].some(({ key }) => credentials[key]?.trim());
+  return hasCredentialChanges || (initial !== draft && serializeSettings(initial) !== serializeSettings(draft));
 }

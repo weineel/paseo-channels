@@ -7,9 +7,9 @@ import { PLUGIN_NAME } from '../shared/identity.ts';
 
 async function openSettings(
   browser: Browser,
-  fixture: 'empty' | 'legacy-feishu' | 'route-review' | 'connection-error' | 'pair-once-fails' | 'large-catalog' | 'group-names' | 'feishu-private-access' | 'feishu-slow-senders' = 'empty',
+  fixture: 'empty' | 'legacy-feishu' | 'route-review' | 'connection-error' | 'pair-once-fails' | 'large-catalog' | 'group-names' | 'feishu-private-access' | 'feishu-slow-senders' | 'two-connections' = 'empty',
   locale = 'zh-CN',
-  { hostDetails = false } = {},
+  { hostDetails = false, surface = 'settings', viewport = { width: 390, height: 844 } } = {},
 ) {
   const controls = fileURLToPath(new URL('./settings-ui/host-controls.tsx', import.meta.url));
   const client = fileURLToPath(new URL('./settings-ui/client.ts', import.meta.url));
@@ -31,8 +31,9 @@ async function openSettings(
       },
     ],
   });
-  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
-  const plugin = `<div id="root" data-fixture="${fixture}" data-locale="${locale}"></div>`;
+  const page = await browser.newPage({ viewport });
+  const workspaceStyle = surface === 'workspace' ? '<style>html, body, #root { height: 100%; margin: 0; }</style>' : '';
+  const plugin = `${workspaceStyle}<div id="root" data-fixture="${fixture}" data-locale="${locale}" data-surface="${surface}"></div>`;
   await page.setContent(
     hostDetails
       ? `<style>body { margin: 0; }</style>
@@ -72,6 +73,93 @@ async function expectPickerOptions(page: Page, label: string, options: string[])
   await list.press('Escape');
   await expect(list).toBeHidden();
 }
+
+test('the first connection stays selected and Save only enables for a change', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'feishu-private-access');
+    const name = page.getByRole('textbox', { name: '连接名称', exact: true });
+    const save = page.getByRole('button', { name: '保存连接', exact: true });
+    await expect(name).toHaveValue('飞书私聊测试', { timeout: 2000 });
+    await expect(save).toBeDisabled();
+    await name.fill('  飞书私聊测试  ');
+    await expect(save).toBeDisabled();
+    await name.fill('飞书私聊测试调整');
+    await expect(save).toBeEnabled();
+    await name.fill('飞书私聊测试');
+    await expect(save).toBeDisabled();
+    await name.fill('飞书私聊测试调整');
+    await save.click();
+    await expect(page.locator('#root')).toHaveAttribute('data-rpc-mutations', 'save');
+    await expect(name).toHaveValue('飞书私聊测试调整');
+    await expect(save).toBeDisabled();
+    await name.fill('飞书私聊测试');
+    await expect(save).toBeEnabled();
+    await name.fill('飞书私聊测试调整');
+    await expect(save).toBeDisabled();
+    assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('the workspace panel keeps the draft until switching connections is confirmed', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'two-connections', 'zh-CN', {
+      surface: 'workspace',
+      viewport: { width: 1120, height: 760 },
+    });
+    const root = page.locator('#root');
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const name = page.getByRole('textbox', { name: '连接名称', exact: true });
+    await expect(name).toHaveValue('已有的飞书机器人', { timeout: 2000 });
+    const other = button('备用 Discord');
+    await expect(other).toBeVisible();
+    const [sidebar, form] = await Promise.all([other.boundingBox(), name.boundingBox()]);
+    assert.ok(sidebar && form && sidebar.x + sidebar.width <= form.x);
+
+    const rule = page.getByRole('region', { name: '编辑群规则', exact: true });
+    await page.getByRole('region', { name: '已启用的群', exact: true })
+      .getByRole('button', { name: '编辑', exact: true }).click();
+    await rule.getByRole('textbox', { name: '允许调用的成员 ID', exact: true }).fill('ou_saved, ou_new');
+    await expect(root).toHaveAttribute('data-modified', 'true');
+    await rule.getByRole('button', { name: '取消', exact: true }).click();
+    await expect(root).toHaveAttribute('data-modified', 'false');
+
+    await name.fill('尚未保存的名称');
+    await expect(root).toHaveAttribute('data-modified', 'true');
+    await other.click();
+    await button('继续编辑').click();
+    await expect(name).toHaveValue('尚未保存的名称');
+    await expect(root).toHaveAttribute('data-modified', 'true');
+    await other.click();
+    await button('放弃修改').click();
+    await expect(name).toHaveValue('备用 Discord');
+    await expect(root).toHaveAttribute('data-modified', 'false');
+
+    await page.setViewportSize({ width: 390, height: 760 });
+    await root.evaluate((element) => element.setAttribute('data-list-unavailable', 'true'));
+    await button('新建连接').click();
+    await expect(name).toHaveValue('');
+    await expect(button('重试')).toBeVisible({ timeout: 6500 });
+    await button('取消').click();
+    await expect(name).toHaveValue('备用 Discord');
+    await root.evaluate((element) => element.removeAttribute('data-list-unavailable'));
+    await button('重试').click();
+
+    await chooseFromPicker(page, '机器人连接', '已有的飞书机器人');
+    await expect(name).toHaveValue('已有的飞书机器人');
+    await button('新建连接').click();
+    await expect(name).toHaveValue('');
+    await button('取消').click();
+    await expect(name).toHaveValue('已有的飞书机器人');
+    assert.equal(await root.getAttribute('data-rpc-mutations'), null);
+    assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
 
 test('feedback menus reopen with the selected option highlighted and keep selection during keyboard navigation', async () => {
   const browser = await chromium.launch();
@@ -155,7 +243,6 @@ test('saved Feishu connections can request permissions without refilling credent
   try {
     const page = await openSettings(browser, 'feishu-private-access');
     const root = page.locator('#root');
-    await page.getByRole('button', { name: '编辑', exact: true }).click();
     const appId = page.getByLabel('App ID', { exact: true });
     const appSecret = page.getByLabel('App Secret', { exact: true });
     await expect(appId).toHaveValue('');
@@ -181,13 +268,12 @@ test('Feishu pairing shows the owner name next to the ID and falls back to the I
   const browser = await chromium.launch();
   try {
     const page = await openSettings(browser, 'feishu-private-access', 'en');
-    const edit = page.getByRole('button', { name: 'Edit', exact: true });
-    await edit.click();
     await expect(page.getByText('Paired owner ou_owner', { exact: true })).toBeVisible();
 
-    await page.getByRole('button', { name: 'Back to connections', exact: true }).first().click();
+    await page.getByRole('button', { name: 'New connection', exact: true }).click();
     await page.locator('#root').evaluate((root: HTMLElement) => { root.dataset.ownerName = '李同事'; });
-    await edit.click();
+    await page.getByRole('region', { name: 'Connection actions' })
+      .getByRole('button', { name: 'Cancel', exact: true }).click();
     await expect(page.getByText('Paired owner 李同事 · ou_owner', { exact: true })).toBeVisible();
     assert.deepEqual(await page.pageErrors(), []);
   } finally {
@@ -199,7 +285,6 @@ test('Feishu direct message rules can choose or edit a recent sender and warn ab
   const browser = await chromium.launch();
   try {
     const page = await openSettings(browser, 'feishu-private-access', 'en');
-    await page.getByRole('button', { name: 'Edit', exact: true }).click();
     await page.getByRole('button', { name: 'Add direct message', exact: true }).click();
     const edit = page.getByRole('region', { name: 'Edit direct message destination' });
     const sender = edit.getByRole('textbox', { name: 'Sender ID' });
@@ -236,7 +321,6 @@ test('Feishu recent sender IDs are usable while names load and stay available if
   try {
     const page = await openSettings(browser, 'feishu-slow-senders', 'en');
     const root = page.locator('#root');
-    await page.getByRole('button', { name: 'Edit', exact: true }).click();
     await page.getByRole('button', { name: 'Add direct message', exact: true }).click();
     const edit = page.getByRole('region', { name: 'Edit direct message destination' });
     const trigger = picker(edit, 'Choose a recent sender');
@@ -295,26 +379,24 @@ test('an existing paired Feishu connection enables platform direct message acces
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     const review = page.getByRole('region', { name: '飞书私聊使用范围' });
     const root = page.locator('#root');
-    await button('编辑').click();
     await expect(review.getByText(/默认消息去向.*发布聊天/)).toBeVisible();
     await expect(review.getByText(/ou_saved.*研发工作区/)).toBeVisible();
     await expect(review.getByText(/只有最先绑定到这个聊天的会话可以使用它/)).toBeVisible();
 
-    await button('保存连接').click();
-    await button('编辑').click();
+    await expect(button('保存连接')).toBeDisabled();
     await review.getByRole('button', { name: '确认使用飞书范围' }).click();
-    await expect(root).toHaveAttribute('data-rpc-mutations', 'save');
+    await expect(button('保存连接')).toBeEnabled();
+    assert.equal(await root.getAttribute('data-rpc-mutations'), null);
     await expect(review.getByText(/保存连接后生效/)).toBeVisible();
 
     await page.getByRole('region', { name: '默认消息去向' }).getByLabel('消息去向').selectOption('');
     await expect(review.getByText(/默认消息去向.*暂不转发/)).toBeVisible();
     await expect(review.getByRole('button', { name: '确认使用飞书范围' })).toBeEnabled();
     await button('保存连接').click();
-    await button('编辑').click();
+    await expect(button('保存连接')).toBeDisabled();
     await expect(review.getByText(/默认消息去向.*暂不转发/)).toBeVisible();
     await review.getByRole('button', { name: '确认使用飞书范围' }).click();
     await button('保存连接').click();
-    await button('编辑').click();
     await expect(page.getByRole('heading', { name: '飞书私聊测试' })).toBeVisible();
     await expect(review).toHaveCount(0);
     const destination = page.getByRole('region', { name: '默认消息去向' });
@@ -323,7 +405,6 @@ test('an existing paired Feishu connection enables platform direct message acces
     await expect(destination.getByText(/只有最先绑定到这个聊天的会话可以使用它/)).toBeVisible();
     await page.getByLabel('连接名称', { exact: true }).fill('飞书私聊已启用');
     await button('保存连接').click();
-    await button('编辑').click();
     await expect(page.getByRole('heading', { name: '飞书私聊已启用' })).toBeVisible();
     await expect(review).toHaveCount(0);
     assert.deepEqual(await page.pageErrors(), []);
@@ -400,8 +481,6 @@ test('settings show the failed connection stage and error code in the host langu
   const browser = await chromium.launch();
   try {
     const page = await openSettings(browser, 'connection-error', 'en');
-    await expect(page.getByText(/Could not load the Feishu SDK.*MODULE_NOT_FOUND/)).toBeVisible();
-    await page.getByRole('button', { name: 'Edit', exact: true }).click();
     await expect(page.getByRole('alert')).toHaveText(/Could not load the Feishu SDK.*MODULE_NOT_FOUND/);
     await page.locator('#root').evaluate((root) => root.setAttribute('data-locale', 'zh-CN'));
     await expect(page.getByRole('alert')).toHaveText(/无法加载飞书 SDK.*MODULE_NOT_FOUND/);
@@ -415,7 +494,7 @@ test('settings use the host language and keep the draft when it changes', async 
   const browser = await chromium.launch();
   try {
     const page = await openSettings(browser, 'empty', 'en');
-    await expect(page.getByRole('region', { name: 'Bot connections' })).toBeVisible();
+    await expect(page.getByRole('complementary', { name: 'Bot connections' })).toBeVisible();
     await page.getByRole('button', { name: 'New connection', exact: true }).click();
     await page.getByLabel('Connection name').fill('Engineering assistant');
     await expect(page.getByRole('option', { name: 'Feishu', exact: true })).toHaveCount(1);
@@ -442,7 +521,7 @@ test('new connections generate a pairing code in one click once their required f
     const page = await openSettings(browser);
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     const field = (name: string) => page.getByLabel(name, { exact: true });
-    const generateCode = button('生成配对码');
+    const generateCode = button('保存并生成配对码');
     const root = page.locator('#root');
 
     await button('新建连接').click();
@@ -466,9 +545,17 @@ test('new connections generate a pairing code in one click once their required f
     await field('App Secret').fill('SYNTHETIC');
     await expect(generateCode).toBeEnabled();
 
+    await root.evaluate((element) => element.setAttribute('data-pair-paused', 'true'));
     await generateCode.click();
     await expect(page.getByRole('heading', { name: '飞书配对测试', exact: true })).toBeVisible();
+    await expect(button('生成配对码')).toBeDisabled();
+    await expect(page.getByText('正在生成配对码…')).toBeVisible();
+    await field('连接名称').fill('飞书配对测试修改');
+    await expect(button('保存连接')).toBeDisabled({ timeout: 1500 });
+    await root.evaluate((element) => element.removeAttribute('data-pair-paused'));
     await expect(page.getByText('12345678', { exact: false })).toBeVisible();
+    await expect(field('连接名称')).toHaveValue('飞书配对测试修改');
+    await expect(button('保存连接')).toBeEnabled();
     await expect(field('App ID')).toHaveValue('');
     await expect(field('App Secret')).toHaveValue('');
     await expect(root).toHaveAttribute('data-rpc-mutations', 'save,pair');
@@ -480,13 +567,33 @@ test('new connections generate a pairing code in one click once their required f
   }
 });
 
+test('an existing connection can generate a pairing code while its unsaved enable setting is off', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'connection-error');
+    const enabled = page.getByRole('checkbox', { name: '启用连接', exact: true });
+    const save = page.getByRole('button', { name: '保存连接', exact: true });
+    const generate = page.getByRole('button', { name: '生成配对码', exact: true });
+
+    await enabled.uncheck();
+    await expect(generate).toBeEnabled({ timeout: 1500 });
+    await generate.click();
+    await expect(page.getByText('12345678', { exact: false })).toBeVisible();
+    await expect(page.locator('#root')).toHaveAttribute('data-rpc-mutations', 'pair');
+    await expect(enabled).not.toBeChecked();
+    await expect(save).toBeEnabled();
+  } finally {
+    await browser.close();
+  }
+});
+
 test('pairing failure after the first save allows a retry without creating another connection', async () => {
   const browser = await chromium.launch();
   try {
     const page = await openSettings(browser, 'pair-once-fails');
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     const field = (name: string) => page.getByLabel(name, { exact: true });
-    const generateCode = button('生成配对码');
+    const generateCode = button('保存并生成配对码');
     const root = page.locator('#root');
 
     await button('新建连接').click();
@@ -500,7 +607,7 @@ test('pairing failure after the first save allows a retry without creating anoth
     await expect(field('App Secret')).toHaveValue('');
     await expect(root).toHaveAttribute('data-rpc-mutations', 'save,pair');
 
-    await generateCode.click();
+    await button('生成配对码').click();
     await expect(page.getByText('12345678', { exact: false })).toBeVisible();
     await expect(root).toHaveAttribute('data-rpc-mutations', 'save,pair,pair');
     assert.deepEqual(await page.pageErrors(), []);
@@ -516,21 +623,22 @@ test('settings saves credentials write-only, validates provider options and rout
     await page.setViewportSize({ width: 390, height: 300 });
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     const field = (name: string) => page.getByLabel(name, { exact: true });
+    const saveAndPair = button('保存并生成配对码');
     const generateCode = button('生成配对码');
-    async function expectConnectionSetupOrder() {
+    async function expectConnectionSetupOrder(pairingLabel: string) {
       const controls = field('启用连接')
         .or(field('App ID'))
         .or(field('App Secret'))
-        .or(generateCode)
+        .or(button(pairingLabel))
         .or(field('更新进度消息'));
       const labels = await controls.evaluateAll((elements) =>
         elements.map((element) => element.getAttribute('aria-label') ?? element.textContent),
       );
-      assert.deepEqual(labels, ['启用连接', 'App ID', 'App Secret', '生成配对码', '更新进度消息']);
+      assert.deepEqual(labels, ['启用连接', 'App ID', 'App Secret', pairingLabel, '更新进度消息']);
     }
     await button('新建连接').click();
-    await expect(generateCode).toBeDisabled();
-    await expectConnectionSetupOrder();
+    await expect(saveAndPair).toBeDisabled();
+    await expectConnectionSetupOrder('保存并生成配对码');
     const credentials = page.getByRole('group', { name: '机器人凭据', exact: true });
     await expect(credentials.getByLabel('App ID', { exact: true })).toBeVisible();
     await expect(credentials.getByLabel('App Secret', { exact: true })).toBeVisible();
@@ -549,21 +657,21 @@ test('settings saves credentials write-only, validates provider options and rout
     await chooseFromPicker(page, '基准分支', 'main');
     await chooseFromPicker(page, 'Provider', 'Codex');
     await chooseFromPicker(page, '模型', '模型一');
-    await generateCode.click();
+    await saveAndPair.click();
     await expect(page.getByText('请选择该模型支持的思考强度')).toBeVisible();
-    await expect(generateCode).toBeEnabled();
+    await expect(saveAndPair).toBeEnabled();
     await expect(page.locator('#root')).not.toHaveAttribute('data-rpc-mutations', /.+/);
     await chooseFromPicker(page, '思考强度', '高');
     await chooseFromPicker(page, '运行模式', '只读');
     await page.getByTestId('settings-detail-scroll-body').evaluate((body) => {
       body.scrollTop = body.scrollHeight;
     });
-    await expect(generateCode).not.toBeInViewport();
+    await expect(saveAndPair).not.toBeInViewport();
     await button('保存连接').click();
     await expect(page.getByRole('heading', { name: '飞书测试', exact: true })).toBeVisible();
     await expect(generateCode).toBeEnabled();
     await expect(generateCode).toBeInViewport();
-    await expectConnectionSetupOrder();
+    await expectConnectionSetupOrder('生成配对码');
     const savedCredentials = page.getByRole('group', { name: '凭据已配置', exact: true });
     await expect(savedCredentials.getByText('留空沿用已保存的凭据。更新时请填写所有凭据字段。')).toBeVisible();
     await expect(savedCredentials.getByLabel('App ID', { exact: true })).toHaveValue('');
@@ -579,7 +687,7 @@ test('settings saves credentials write-only, validates provider options and rout
     await page.getByLabel('每个话题独立会话').check();
     await button('应用规则').click();
     await button('保存连接').click();
-    await button('编辑').click();
+    await expect(button('保存连接')).toBeDisabled();
     const group = page.getByRole('region', { name: '已启用的群' });
     await group.getByRole('button', { name: '编辑' }).click();
     await expect(field('群 ID')).toHaveValue('oc_test');
@@ -599,19 +707,19 @@ test('settings saves credentials write-only, validates provider options and rout
     await expect(page.getByText('测试助手 Codex / Quick / Default')).toBeVisible();
     await field('启用连接').uncheck();
     await button('保存连接').click();
-    await expect(page.getByText('飞书 · 已停用', { exact: false })).toBeVisible();
-    await button('编辑').click();
+    await expect(button('保存连接')).toBeDisabled();
+    await expect(field('启用连接')).not.toBeChecked();
     await button('移除').click();
     await button('确认移除').click();
     await expect(button('新建连接')).toBeVisible();
-    await expect(button('编辑')).toHaveCount(0);
+    await expect(field('连接名称')).toHaveCount(0);
     assert.deepEqual(await page.pageErrors(), []);
   } finally {
     await browser.close();
   }
 });
 
-test('connection editors keep host details above the pinned bottom actions', async () => {
+test('connection actions stay in view while scrolling and leave host details reachable', async () => {
   const browser = await chromium.launch();
   try {
     const page = await openSettings(browser, 'legacy-feishu', 'zh-CN', { hostDetails: true });
@@ -620,44 +728,18 @@ test('connection editors keep host details above the pinned bottom actions', asy
     const actions = page.getByRole('region', { name: '连接操作' });
     const scrollBody = page.getByTestId('settings-detail-scroll-body');
     const button = (name: string) => page.getByRole('button', { name, exact: true });
-    const arrowIcon = page.locator('[data-host-icon="ArrowLeft"]');
-    const headerBack = button('返回连接列表').filter({ has: arrowIcon });
-    const connectionList = page.getByRole('region', { name: '机器人连接' });
     const details = page.getByRole('region', { name: '插件详情' });
-    async function expectDetailsAboveActions() {
+    async function expectHostDetailsReachable() {
       await scrollBody.evaluate((body) => body.scrollTo({ top: body.scrollHeight, behavior: 'instant' }));
       await expect(details.getByText('来源')).toBeInViewport();
-      await expect(actions).toBeInViewport({ ratio: 1 });
-      const detailsAtEnd = await details.boundingBox();
-      const barAtEnd = await actions.boundingBox();
-      assert.ok(detailsAtEnd && barAtEnd);
-      expect(barAtEnd.y).toBeGreaterThanOrEqual(detailsAtEnd.y + detailsAtEnd.height);
     }
     await expect(details.getByText('来源')).toBeVisible();
-    await button('编辑').click();
     const title = page.getByRole('heading', { name: '已有的飞书机器人', exact: true });
     await expect(title).toBeVisible();
-    await expect(details).toBeVisible();
-    await expect(headerBack).toHaveText('');
-    const titleBox = await title.boundingBox();
-    const arrowBox = await headerBack.boundingBox();
-    const iconBox = await arrowIcon.boundingBox();
-    const sectionBox = await page.getByRole('region', { name: '已有的飞书机器人', exact: true }).boundingBox();
-    assert.ok(titleBox && arrowBox && iconBox && sectionBox);
-    expect(iconBox.x).toBeCloseTo(sectionBox.x, 0);
-    expect(titleBox.x - (iconBox.x + iconBox.width)).toBeCloseTo(8, 0);
-    expect(arrowBox.width).toBeGreaterThanOrEqual(32);
-    expect(arrowBox.x + arrowBox.width).toBeLessThanOrEqual(titleBox.x);
-    expect(arrowBox.y + arrowBox.height / 2).toBeCloseTo(titleBox.y + titleBox.height / 2, 0);
-    await headerBack.click();
-    await expect(connectionList).toBeVisible();
-    await expect(details.getByText('来源')).toBeVisible();
-
-    await button('编辑').click();
-    await expect(actions.getByRole('button')).toHaveText(['移除', '返回连接列表', '保存连接']);
+    await expect(actions.getByRole('button')).toHaveText(['移除', '保存连接']);
     await scrollBody.evaluate((body) => body.scrollTo({ top: 0, behavior: 'instant' }));
 
-    const [first, second, last] = await actions.getByRole('button').evaluateAll((buttons) =>
+    const [first, last] = await actions.getByRole('button').evaluateAll((buttons) =>
       buttons.map((item) => {
         const { x, right, y, height } = item.getBoundingClientRect();
         return { x, right, centerY: y + height / 2 };
@@ -665,13 +747,10 @@ test('connection editors keep host details above the pinned bottom actions', asy
     );
     const bar = await actions.boundingBox();
     assert.ok(bar);
-    expect(first.right).toBeLessThanOrEqual(second.x);
-    expect(second.right).toBeLessThanOrEqual(last.x);
-    expect(first.centerY).toBeCloseTo(second.centerY, 0);
-    expect(second.centerY).toBeCloseTo(last.centerY, 0);
+    expect(first.right).toBeLessThanOrEqual(last.x);
+    expect(first.centerY).toBeCloseTo(last.centerY, 0);
     expect(first.x - bar.x).toBeLessThan(24);
     expect(bar.x + bar.width - last.right).toBeLessThan(24);
-    expect(second.x - first.right).toBeGreaterThan(last.x - second.right);
     expect(Math.abs(bar.y + bar.height - viewport.height)).toBeLessThan(16);
 
     const scrollTop = await scrollBody.evaluate((body) => {
@@ -685,7 +764,7 @@ test('connection editors keep host details above the pinned bottom actions', asy
     expect(scrolledBar.y).toBeCloseTo(bar.y, 0);
     await expect(actions.getByRole('button', { name: '保存连接' })).toBeInViewport();
 
-    await expectDetailsAboveActions();
+    await expectHostDetailsReachable();
 
     await button('移除').click();
     await expect(actions.getByRole('button')).toHaveText(['取消移除', '确认移除']);
@@ -693,7 +772,7 @@ test('connection editors keep host details above the pinned bottom actions', asy
     await expect(button('移除')).toBeVisible();
     await button('移除').click();
     await button('确认移除').click();
-    await expect(button('编辑')).toHaveCount(0);
+    await expect(page.getByLabel('连接名称', { exact: true })).toHaveCount(0);
     await expect(details.getByText('来源')).toBeVisible();
 
     await button('新建连接').click();
@@ -701,9 +780,9 @@ test('connection editors keep host details above the pinned bottom actions', asy
     await expect(button('移除')).toHaveCount(0);
     await expect(button('保存连接')).toBeInViewport();
     await expect(page.getByRole('heading', { name: '新建机器人连接' })).toBeVisible();
-    await expectDetailsAboveActions();
-    await headerBack.click();
-    await expect(connectionList).toBeVisible();
+    await expectHostDetailsReachable();
+    await actions.getByRole('button', { name: '取消', exact: true }).click();
+    await expect(button('新建连接')).toBeVisible();
     assert.deepEqual(await page.pageErrors(), []);
   } finally {
     await browser.close();
@@ -716,7 +795,6 @@ test('legacy Feishu connections persist independent receipt and completion setti
     const page = await openSettings(browser, 'legacy-feishu');
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     const field = (name: string) => page.getByLabel(name, { exact: true });
-    await button('编辑').click();
     await expect(picker(page, '处理提示')).toHaveText('在原消息上回应表情');
     await expect(picker(page, '回应表情')).toHaveText('⌨️ 打字');
     const completion = field('完成后添加 DONE 表情');
@@ -738,7 +816,7 @@ test('legacy Feishu connections persist independent receipt and completion setti
         await expect(picker(page, '回应表情')).toHaveCount(0);
       }
       await button('保存连接').click();
-      await button('编辑').click();
+      await expect(button('保存连接')).toBeDisabled();
       await expect(picker(page, '处理提示')).toHaveText(label);
       await expect(completion).toBeChecked();
       if (mode === 'off') await expect(cleanup).toHaveCount(0);
@@ -747,10 +825,9 @@ test('legacy Feishu connections persist independent receipt and completion setti
     await expect(picker(page, '回应表情')).toHaveText('🤔 思考');
     await completion.uncheck();
     await button('保存连接').click();
-    await button('编辑').click();
+    await expect(button('保存连接')).toBeDisabled();
     await expect(completion).not.toBeChecked();
     await expect(picker(page, '回应表情')).toHaveText('🤔 思考');
-    await page.getByRole('region', { name: '连接操作' }).getByRole('button', { name: '返回连接列表' }).click();
     await button('新建连接').click();
     for (const channel of ['dingtalk', 'discord', 'telegram']) {
       await field('渠道').selectOption(channel);
@@ -780,13 +857,12 @@ test('飞书关闭进度时暂停文字提示，保留已选偏好并允许改�
     const paused = '文字提示已暂停（需开启「更新进度消息」）';
     const off = '关闭提示';
 
-    await button('编辑').click();
     await chooseFromPicker(page, '处理提示', text);
     await progress.uncheck();
     await expect(receipt).toHaveText(paused);
     await expectPickerOptions(page, '处理提示', [reaction, paused, off]);
     await button('保存连接').click();
-    await button('编辑').click();
+    await expect(button('保存连接')).toBeDisabled();
     await expect(receipt).toHaveText(paused);
     await progress.check();
     await expect(receipt).toHaveText(text);
@@ -834,10 +910,34 @@ test('进度设置按连接回读，关闭后隐藏从属项并保留钉钉模�
     await expect(field('进度卡片模板 ID')).toHaveValue('card-example');
     await field('进度卡片模板 ID').fill('');
     await button('保存连接').click();
-    await button('编辑').click();
+    await expect(button('保存连接')).toBeDisabled();
     await expect(field('更新进度消息')).toBeChecked();
     await expect(field('进度卡片模板 ID')).toHaveValue('');
     assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('a group rule can only be applied after a valid change', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'legacy-feishu');
+    const groups = page.getByRole('region', { name: '已启用的群' });
+    const rule = page.getByRole('region', { name: '编辑群规则' });
+    const apply = rule.getByRole('button', { name: '应用规则', exact: true });
+    await groups.getByRole('button', { name: '编辑', exact: true }).click();
+    await expect(apply).toBeDisabled({ timeout: 2000 });
+    const members = rule.getByRole('textbox', { name: '允许调用的成员 ID', exact: true });
+    await members.fill('ou_saved, ou_new');
+    await expect(apply).toBeEnabled();
+    await members.fill('  ou_saved  ');
+    await expect(apply).toBeDisabled();
+    await rule.getByRole('button', { name: '取消', exact: true }).click();
+    await groups.getByRole('button', { name: '添加群', exact: true }).click();
+    await expect(apply).toBeDisabled();
+    await rule.getByRole('textbox', { name: '群 ID', exact: true }).fill('oc_new');
+    await expect(apply).toBeEnabled();
   } finally {
     await browser.close();
   }
@@ -848,7 +948,6 @@ test('group rule actions share a right-aligned footer on narrow screens', async 
   try {
     const page = await openSettings(browser, 'legacy-feishu');
     await page.setViewportSize({ width: 360, height: 640 });
-    await page.getByRole('button', { name: '编辑', exact: true }).click();
     const groups = page.getByRole('region', { name: '已启用的群' });
     const rule = page.getByRole('region', { name: '编辑群规则' });
     const actions = rule.getByRole('group', { name: '规则操作', exact: true });
@@ -887,7 +986,6 @@ test('group access modes preserve members and an empty blocklist allows everyone
     const field = (name: string) => page.getByLabel(name, { exact: true });
     const groups = page.getByRole('region', { name: '已启用的群' });
     const editGroup = () => groups.getByRole('button', { name: '编辑', exact: true }).click();
-    await button('编辑').click();
     await expect(groups.getByText('白名单 · 已列入 1 人', { exact: false })).toBeVisible();
     await editGroup();
     await expect(field('群授权模式')).toHaveValue('allowlist');
@@ -903,7 +1001,7 @@ test('group access modes preserve members and an empty blocklist allows everyone
     await field('群授权模式').selectOption('blocklist');
     await button('应用规则').click();
     await button('保存连接').click();
-    await button('编辑').click();
+    await expect(button('保存连接')).toBeDisabled();
     await expect(groups.getByText('黑名单 · 已禁止 2 人', { exact: false })).toBeVisible();
     await editGroup();
     await expect(field('群授权模式')).toHaveValue('blocklist');
@@ -911,7 +1009,7 @@ test('group access modes preserve members and an empty blocklist allows everyone
     await field('禁止调用的成员 ID').fill('');
     await button('应用规则').click();
     await button('保存连接').click();
-    await button('编辑').click();
+    await expect(button('保存连接')).toBeDisabled();
     await expect(groups.getByText('黑名单 · 所有群成员均可调用', { exact: false })).toBeVisible();
     await editGroup();
     await expect(field('群授权模式')).toHaveValue('blocklist');
@@ -935,14 +1033,10 @@ test('an unavailable bound workspace prompts its owner to reselect the destinati
     const page = await openSettings(browser, 'route-review');
     const warning = '有消息去向不可用，请重新选择。';
     const button = (name: string) => page.getByRole('button', { name, exact: true });
-    const list = page.getByRole('region', { name: '机器人连接' });
-    await expect(list.getByRole('alert')).toHaveText(warning);
-    await button('编辑').click();
     const destinations = page.getByRole('region', { name: '默认消息去向' });
     await expect(destinations.getByText(warning, { exact: false })).toBeVisible();
-    await page.getByRole('region', { name: '连接操作' }).getByRole('button', { name: '返回连接列表' }).click();
     await button('新建连接').click();
-    await expect(page.getByText(warning, { exact: false })).toHaveCount(0);
+    await expect(destinations.getByText(warning, { exact: false })).toHaveCount(0);
   } finally {
     await browser.close();
   }
@@ -952,7 +1046,6 @@ test('enabled groups display names with ID fallback and keep manually configured
   const browser = await chromium.launch();
   try {
     const page = await openSettings(browser, 'group-names');
-    await page.getByRole('button', { name: '编辑', exact: true }).click();
     const groups = page.getByRole('region', { name: '已启用的群' });
     await expect(groups.getByText('测试群', { exact: false })).toBeVisible();
     await expect(groups.getByText('手动配置的群', { exact: false })).toBeVisible();

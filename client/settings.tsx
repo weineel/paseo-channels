@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { openExternalUrl, useRpc, type PluginSurfaceProps } from '@getpaseo/plugin/client';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { Keyboard, View } from 'react-native';
+import { openExternalUrl, useRpc, type PluginSurfaceProps, type PluginTab, type PluginWorkspacePanelProps } from '@getpaseo/plugin/client';
 import {
   copyText,
-  Icon,
   SettingsAction,
   SettingsCard,
   SettingsInput,
@@ -27,9 +27,10 @@ import {
   saveRpc,
 } from '../shared/rpc.ts';
 import { ConnectionActions } from './connection-actions.tsx';
+import { ConnectionLayout } from './connection-layout.tsx';
 import { CredentialFields } from './credentials.tsx';
 import { FeedbackSettings } from './feedback.tsx';
-import { normalizeConnection, readCredentials } from './form.ts';
+import { connectionChanged, normalizeConnection, readCredentials } from './form.ts';
 import { SettingsError, useSettingsTranslation, type SettingsTranslator } from './i18n.ts';
 import { useResource } from './resources.ts';
 import { RouteFields } from './routes.tsx';
@@ -156,7 +157,7 @@ function Pairing({
       <SettingsAction
         label={t('pairOwner')}
         hint={hint}
-        actionLabel={ticket ? t('regenerateCode') : t('generateCode')}
+        actionLabel={bot ? t(ticket ? 'regenerateCode' : 'generateCode') : t('saveAndGenerateCode')}
         disabled={disabled}
         onPress={() => {
           setCopyFailed(false);
@@ -178,58 +179,37 @@ function Pairing({
 
 function ConnectionSection({
   title,
-  backLabel,
-  onBack,
-  busy,
-  revealPairing,
+  status,
+  revealHeader,
   surface,
   children,
 }: {
   title: string;
-  backLabel: string;
-  onBack(): void;
-  busy: boolean;
-  revealPairing?: boolean;
+  status?: string;
+  revealHeader?: boolean;
   surface: PluginSurfaceProps;
   children: ReactNode;
 }) {
   const section = useRef<HTMLElement>(null);
   useEffect(() => {
-    if (revealPairing) section.current?.scrollIntoView({ block: 'start' });
-  }, [revealPairing]);
+    if (revealHeader) section.current?.scrollIntoView({ block: 'start' });
+  }, [revealHeader]);
   if (surface.layout.platform !== 'web') {
-    return <SettingsSection title={title}>{children}</SettingsSection>;
+    return (
+      <SettingsSection title={title}>
+        {status && <SettingsRow label={status} />}
+        {children}
+      </SettingsSection>
+    );
   }
   const { colors } = surface.theme;
   return (
     <section ref={section} aria-label={title} style={{ marginBottom: 24 }}>
-      <header style={{ display: 'flex', alignItems: 'center', marginBottom: 8 }}>
-        <button
-          type="button"
-          aria-label={backLabel}
-          title={backLabel}
-          disabled={busy}
-          onClick={onBack}
-          style={{
-            display: 'grid',
-            placeItems: 'center',
-            width: 32,
-            height: 32,
-            flexShrink: 0,
-            marginInlineStart: -8,
-            padding: 0,
-            border: 0,
-            borderRadius: 6,
-            background: 'transparent',
-            cursor: busy ? 'default' : 'pointer',
-            opacity: busy ? 0.55 : 1,
-          }}
-        >
-          <Icon name="ArrowLeft" size={16} color={colors.foregroundMuted} />
-        </button>
-        <h2 style={{ margin: 0, fontSize: 13, fontWeight: 500, color: colors.foregroundMuted }}>
+      <header style={{ marginBottom: 12, overflowWrap: 'anywhere' }}>
+        <h2 style={{ margin: 0, fontSize: 17, fontWeight: 600, color: colors.foreground }}>
           {title}
         </h2>
+        {status && <div style={{ marginTop: 4, fontSize: 13, color: colors.foregroundMuted }}>{status}</div>}
       </header>
       {children}
     </section>
@@ -250,31 +230,40 @@ function ConnectionEditor({
   current,
   revision,
   initialPairing,
-  revealPairing,
-  close,
+  revealHeader,
+  busy,
+  setBusy,
+  onCancel,
   onSaved,
+  onRemoved,
+  onDirtyChange,
   surface,
 }: {
   initial: Connection;
   current?: PublicConnection;
   revision?: string;
-  initialPairing?: PairingResult;
-  revealPairing?: boolean;
-  close(): void;
-  onSaved(created?: PublicConnection, pairing?: PairingResult): void;
+  initialPairing?: Promise<PairingResult>;
+  revealHeader?: boolean;
+  busy: boolean;
+  setBusy(busy: boolean): void;
+  onCancel(): void;
+  onSaved(saved: PublicConnection, pairing?: Promise<PairingResult>): void;
+  onRemoved(): void;
+  onDirtyChange(dirty: boolean): void;
   surface: PluginSurfaceProps;
 }) {
   const { t, locale } = useSettingsTranslation();
   const [draft, setDraft] = useState<Connection>(initial);
   const [confirmedPrivateDraft, setConfirmedPrivateDraft] = useState<Connection>();
   const [credentials, setCredentials] = useState<Credentials>({});
-  const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [editingRule, setEditingRule] = useState(false);
+  const [ruleChanged, setRuleChanged] = useState(false);
   const [error, setError] = useState<SettingsError>();
   const [permissionFailed, setPermissionFailed] = useState(false);
-  const [pairing, setPairing] = useState(initialPairing);
+  const [pairing, setPairing] = useState<PairingResult>();
+  const [waitingForPairing, setWaitingForPairing] = useState(Boolean(initialPairing));
   const save = useRpc(saveRpc),
     remove = useRpc(removeRpc),
     pair = useRpc(pairRpc),
@@ -287,14 +276,29 @@ function ConnectionEditor({
   const canRequestPermissions = Boolean(appId || current?.hasCredentials);
   const needsPrivateAccessReview = current?.channel === 'feishu' && !!current.owner && !current.feishuPrivateAccess;
   const privateAccessConfirmed = needsPrivateAccessReview && confirmedPrivateDraft === draft;
+  const changed = privateAccessConfirmed || connectionChanged(initial, draft, credentials);
+  const dirty = changed || ruleChanged;
+  useLayoutEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
   const platformPrivateAccess = draft.channel === 'feishu' && (!current || current.feishuPrivateAccess === 'platform');
   const defaultChat = draft.route?.kind === 'agent' && draft.route.agentId ? draft.route : undefined;
-  const canPair = draft.enabled && (current
+  const canPair = current
     ? current.enabled && current.hasCredentials
-    : Boolean(draft.name.trim()) && channelFields[draft.channel].every(({ key }) => credentials[key]?.trim()));
-  const pairingHint = !draft.enabled || (current && !canPair)
-    ? t('pairAfterSave')
-    : current ? t('pairOwnerHint') : t('pairOnCreateHint');
+    : draft.enabled && Boolean(draft.name.trim()) && channelFields[draft.channel].every(({ key }) => credentials[key]?.trim());
+  const pairUnavailable = !canPair || confirmDelete || waitingForPairing || (!current && editingRule);
+  const pairNeedsSave = current ? !canPair : !draft.enabled;
+  const pairingHint = t(waitingForPairing ? 'pairingInProgress'
+    : pairNeedsSave ? 'pairAfterSave' : current ? 'pairOwnerHint' : 'pairOnCreateHint');
+  useEffect(() => {
+    if (!initialPairing) return;
+    let active = true;
+    void initialPairing.then((result) => {
+      if (active) {
+        setPairing(result);
+        setWaitingForPairing(false);
+      }
+    });
+    return () => { active = false; };
+  }, [initialPairing]);
   useEffect(() => {
     const ticket = pairing?.ticket;
     if (!ticket) return;
@@ -361,7 +365,10 @@ function ConnectionEditor({
   }
 
   async function submit(action: 'save' | 'remove' | 'pair') {
-    if (busyRef.current || (action === 'pair' && (!canPair || editingRule || confirmDelete))) return;
+    if (busyRef.current || waitingForPairing) return;
+    if (action === 'save' && (!changed || editingRule || confirmDelete)) return;
+    if (action === 'pair' && pairUnavailable) return;
+    if (surface.layout.platform !== 'web') Keyboard.dismiss();
     busyRef.current = true;
     setBusy(true);
     setError(undefined);
@@ -369,7 +376,7 @@ function ConnectionEditor({
       if (action === 'remove') {
         if (!revision) return;
         await remove({ id: initial.id, expectedRevision: revision });
-        onSaved();
+        onRemoved();
         return;
       }
       if (action === 'pair' && current) {
@@ -378,12 +385,8 @@ function ConnectionEditor({
         return;
       }
       const saved = await saveDraft();
-      if (action === 'pair') {
-        if (!saved) throw new SettingsError((t) => t('connectionChanged'));
-        onSaved(saved, await requestPairing(saved.id));
-      } else {
-        onSaved(revision ? undefined : saved);
-      }
+      if (!saved) throw new SettingsError((t) => t('connectionChanged'));
+      onSaved(saved, action === 'pair' ? requestPairing(saved.id) : undefined);
     } catch (reason) {
       if (reason instanceof SettingsError) {
         setError(reason);
@@ -402,10 +405,8 @@ function ConnectionEditor({
     <>
       <ConnectionSection
         title={current ? current.name : t('newBotConnection')}
-        backLabel={t('returnToList')}
-        onBack={close}
-        busy={busy}
-        revealPairing={revealPairing}
+        status={current && `${t(current.channel)} · ${t(statusMessages[current.status])}`}
+        revealHeader={revealHeader}
         surface={surface}
       >
         <SettingsCard>
@@ -428,7 +429,6 @@ function ConnectionEditor({
           />
           <SettingsSwitch
             label={t('enableConnection')}
-            hint={current ? t(statusMessages[current.status]) : undefined}
             error={current && connectionErrorText(current, t)}
             value={draft.enabled}
             onValueChange={(enabled) => setDraft({ ...draft, enabled })}
@@ -464,7 +464,7 @@ function ConnectionEditor({
           <Pairing
             bot={current}
             hint={pairingHint}
-            disabled={busy || editingRule || confirmDelete || !canPair}
+            disabled={busy || pairUnavailable}
             result={pairing}
             onGenerate={() => void submit('pair')}
           />
@@ -512,6 +512,7 @@ function ConnectionEditor({
         saved={Boolean(current)}
         owner={current?.owner}
         onEditing={setEditingRule}
+        onDraftChange={setRuleChanged}
       />
       {needsPrivateAccessReview && !editingRule && (
         <SettingsSection title={t('feishuPrivateAccess')}>
@@ -537,16 +538,30 @@ function ConnectionEditor({
 
   return (
     <>
-      {surface.layout.platform === 'web' ? <div>{fields}</div> : fields}
+      {surface.layout.platform === 'web' ? (
+        <fieldset disabled={busy} inert={busy} style={{ minWidth: 0, padding: 0, margin: 0, border: 0 }}>
+          {fields}
+        </fieldset>
+      ) : (
+        <View
+          pointerEvents={busy ? 'none' : 'auto'}
+          accessibilityElementsHidden={busy}
+          importantForAccessibility={busy ? 'no-hide-descendants' : 'auto'}
+        >
+          {fields}
+        </View>
+      )}
       <ConnectionActions
         surface={surface}
-        busy={busy}
+        busy={busy || waitingForPairing}
         editingRule={editingRule}
         existing={Boolean(current)}
+        changed={changed}
+        dirty={dirty}
         confirmingRemoval={confirmDelete}
         setConfirmingRemoval={setConfirmDelete}
         error={error?.translate(t)}
-        onBack={close}
+        onCancel={onCancel}
         onSave={() => void submit('save')}
         onRemove={() => void submit('remove')}
       />
@@ -554,72 +569,133 @@ function ConnectionEditor({
   );
 }
 
-function SettingsContent({ surface }: { surface: PluginSurfaceProps }) {
+type Editing = (
+  | { kind: 'new'; connection: Connection; previousId?: string }
+  | { kind: 'existing'; connection: PublicConnection; pairing?: Promise<PairingResult> }
+) & { revealHeader?: boolean };
+
+function SettingsContent({ surface, tab }: { surface: PluginSurfaceProps; tab?: PluginTab }) {
   const { t } = useSettingsTranslation();
   const list = useRpc(listRpc);
   const state = useResource(
     useCallback(() => list({}), [list]),
     5000,
+    { retainDataOnError: true },
   );
-  const [editing, setEditing] = useState<{
-    initial: Connection;
-    original?: PublicConnection;
-    pairing?: PairingResult;
-    revealPairing?: boolean;
-  }>();
-  function open(bot?: PublicConnection) {
-    setEditing({ initial: bot ?? createConnection(), original: bot });
+  const [editing, setEditing] = useState<Editing>();
+  const [editorVersion, setEditorVersion] = useState(0);
+  const [dirty, setDirty] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<string | null>();
+  const original = editing?.kind === 'existing' ? editing.connection : undefined;
+  const current = original && (state.data?.find(({ id }) => id === original.id) ?? original);
+
+  const resetEditor = useCallback((next?: Editing) => {
+    setEditing(next);
+    setEditorVersion((version) => version + 1);
+    setDirty(false);
+    setPending(undefined);
+  }, []);
+  useEffect(() => {
+    if (!state.data || dirty || busy || editing?.kind === 'new') return;
+    const latest = state.data.find(({ id }) => id === original?.id) ?? state.data[0];
+    if (latest && (!original || latest.id !== original.id || latest.revision !== original.revision)) {
+      resetEditor({ kind: 'existing', connection: latest });
+    } else if (!latest && original) {
+      resetEditor();
+    }
+  }, [state.data, dirty, busy, editing, original, resetEditor]);
+
+  const setModified = tab?.setModified;
+  useLayoutEffect(() => {
+    setModified?.(dirty);
+  }, [setModified, dirty]);
+  useLayoutEffect(() => () => setModified?.(false), [setModified]);
+
+  function switchTo(id: string | null) {
+    if (id === null) {
+      const previousId = editing?.kind === 'new' ? editing.previousId : original?.id;
+      resetEditor({ kind: 'new', connection: createConnection(), previousId, revealHeader: true });
+      return;
+    }
+    const connection = state.data?.find((bot) => bot.id === id);
+    if (connection) resetEditor({ kind: 'existing', connection, revealHeader: true });
   }
-  function close() {
-    setEditing(undefined);
-    state.refresh();
+  function requestSwitch(id: string | null) {
+    if (busy || id === original?.id || id === '') return;
+    if (dirty) setPending(id);
+    else switchTo(id);
   }
-  if (editing) {
-    const { initial, original, pairing, revealPairing } = editing;
-    return (
-      <ConnectionEditor
-        key={`${initial.id}:${original ? 'saved' : 'draft'}`}
-        initial={initial}
-        revision={original?.revision}
-        current={original && (state.data?.find((bot) => bot.id === initial.id) ?? original)}
-        initialPairing={pairing}
-        revealPairing={revealPairing}
-        close={close}
-        onSaved={(created, pairing) => {
-          if (created) {
-            setEditing({ initial: created, original: created, pairing, revealPairing: true });
-            state.refresh();
-          } else {
-            close();
-          }
-        }}
-        surface={surface}
-      />
-    );
+  function cancel() {
+    const previousId = editing?.kind === 'new' ? editing.previousId : original?.id;
+    const previous = state.data
+      ? state.data.find(({ id }) => id === previousId) ?? state.data[0]
+      : current;
+    resetEditor(previous ? { kind: 'existing', connection: previous, revealHeader: editing?.kind === 'new' } : undefined);
+  }
+  function saved(connection: PublicConnection, pairing?: Promise<PairingResult>) {
+    state.updateData((connections = []) => connections.some(({ id }) => id === connection.id)
+      ? connections.map((bot) => bot.id === connection.id ? connection : bot)
+      : [...connections, connection]);
+    resetEditor({ kind: 'existing', connection, pairing, revealHeader: editing?.kind === 'new' });
+  }
+  function removed() {
+    state.updateData((connections = []) => connections.filter(({ id }) => id !== original?.id));
+    resetEditor();
   }
   return (
-    <SettingsSection title={t('botConnections')}>
-      <SettingsCard>
-        {state.error && (
-          <SettingsAction label={t('resourceFailed')} actionLabel={t('retry')} onPress={state.refresh} />
-        )}
-        {!state.data && !state.error && <SettingsRow label={t('loadingConnections')} />}
-        {state.data?.map((bot) => (
-          <SettingsAction
-            key={bot.id}
-            label={bot.name}
-            hint={[t(bot.channel), t(statusMessages[bot.status]), connectionErrorText(bot, t)].filter(Boolean).join(' · ')}
-            error={bot.needsRouteReview ? t('reviewDestination') : undefined}
-            actionLabel={t('edit')}
-            onPress={() => open(bot)}
-          />
-        ))}
-        <SettingsAction label={t('addBot')} actionLabel={t('newConnection')} onPress={() => open()} />
-      </SettingsCard>
-    </SettingsSection>
+    <ConnectionLayout
+      surface={surface}
+      workspace={Boolean(tab)}
+      connections={(state.data ?? []).map((bot) => ({
+        value: bot.id,
+        label: bot.name,
+        status: [t(bot.channel), t(statusMessages[bot.status]), bot.needsRouteReview && t('reviewDestination')]
+          .filter(Boolean).join(' · '),
+        online: bot.status === 'online',
+      }))}
+      selectedId={original?.id ?? ''}
+      disabled={busy}
+      resourceStatus={state.error ? 'failed' : state.data ? 'ready' : 'loading'}
+      confirmingSwitch={pending !== undefined}
+      onRetry={state.refresh}
+      onSelect={requestSwitch}
+      onNew={() => requestSwitch(null)}
+      onKeepEditing={() => setPending(undefined)}
+      onDiscard={() => {
+        setPending(undefined);
+        if (pending !== undefined && !busy) switchTo(pending);
+      }}
+    >
+      {editing ? (
+        <ConnectionEditor
+          key={editorVersion}
+          initial={editing.connection}
+          revision={original?.revision}
+          current={current}
+          initialPairing={editing.kind === 'existing' ? editing.pairing : undefined}
+          revealHeader={editing.revealHeader}
+          busy={busy}
+          setBusy={setBusy}
+          onCancel={cancel}
+          onSaved={saved}
+          onRemoved={removed}
+          onDirtyChange={setDirty}
+          surface={surface}
+        />
+      ) : state.data?.length === 0 && (
+        <SettingsSection title={t('botConnections')}>
+          <SettingsCard><SettingsRow label={t('noConnections')} /></SettingsCard>
+        </SettingsSection>
+      )}
+    </ConnectionLayout>
   );
 }
 
 export function ChannelSettings(surface: PluginSurfaceProps) {
   return <SettingsContent key={surface.host.id} surface={surface} />;
+}
+
+export function ChannelWorkspacePanel(surface: PluginWorkspacePanelProps) {
+  return <SettingsContent key={`${surface.host.id}:${surface.tab.id}`} surface={surface} tab={surface.tab} />;
 }
