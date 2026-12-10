@@ -1,4 +1,5 @@
-import type { ProgressToolCalls, ProgressView, ReplyReceipt, Transport } from '../shared/channel.ts';
+import { createHash } from 'node:crypto';
+import type { ProgressTimelineItem, ProgressToolCalls, ProgressView, ReplyReceipt, Transport } from '../shared/channel.ts';
 import { defaultFeedbackSettings, type Connection } from '../shared/model.ts';
 import type { Job, Store } from './store.ts';
 import { restoreToolProgress } from './tool-progress.ts';
@@ -8,6 +9,7 @@ export interface JobProgress {
   stages: ProgressStage[];
   tools: string;
   toolCalls?: ProgressToolCalls;
+  timeline?: ProgressTimelineItem[];
   receipt?: ReplyReceipt;
   published?: string;
   finalDelivery?: 'inline' | 'reply';
@@ -25,12 +27,14 @@ export function progressView(progress: JobProgress): ProgressView {
 }
 
 function progressVersion(view: ProgressView) {
+  if (view.timeline?.length) return createHash('sha256').update(JSON.stringify(view)).digest('hex');
   return view.toolCalls ? JSON.stringify([view.details, view.toolCalls]) : view.details;
 }
 
 // All changes to one job run serially under the bridge's agent reservation.
 export class RunProgress {
   private lastTyping = 0;
+  private timeline?: ProgressTimelineItem[];
   constructor(
     private job: Job,
     private transport: Transport,
@@ -69,20 +73,29 @@ export class RunProgress {
     return !!progress.receipt;
   }
 
-  async observe(stage: '执行中' | '等待批准' | undefined, tools?: string, toolCalls?: ProgressToolCalls) {
+  async observe(
+    stage: '执行中' | '等待批准' | undefined,
+    tools?: string,
+    toolCalls?: ProgressToolCalls,
+    timeline?: ProgressTimelineItem[],
+  ) {
     const progress = this.job.progress;
     if (!progress?.receipt || !this.transport.updateProgress) return;
     const detail = this.detail;
     if (tools !== undefined) progress.tools = detail === 'tools' ? tools : '';
     if (toolCalls !== undefined) progress.toolCalls = detail === 'tools' ? toolCalls : undefined;
-    // A terminal snapshot supplies tool outcomes without implying the turn is still executing.
-    if (!stage) return;
+    if (timeline) this.timeline = timeline;
+    // Persist the final snapshot with the answer so an interrupted edit can be retried.
+    if (!stage) {
+      if (timeline) progress.timeline = timeline;
+      return;
+    }
     if (stage === '执行中') await this.typing();
     if (progress.stages.at(-1) !== stage) {
       progress.stages.push(stage);
       progress.stages = progress.stages.slice(-16);
     }
-    const view = progressView(progress);
+    const view: ProgressView = { ...progressView(progress), ...(this.timeline?.length && { timeline: this.timeline }) };
     const version = progressVersion(view);
     if (version === progress.published) return;
     this.assertCurrent();
@@ -93,6 +106,18 @@ export class RunProgress {
     this.store.update(this.job);
   }
 
+  private finalView(progress: JobProgress, answer: string): ProgressView {
+    const view = progressView(progress);
+    const timeline = this.job.failed ? undefined : progress.timeline;
+    const finalText = timeline?.findLastIndex((item) => item.type === 'text') ?? -1;
+    if (!timeline || finalText < 0) return { ...view, answer };
+    // Delivery can add a workspace notice. Use the completed reply in the same text position.
+    return {
+      ...view,
+      timeline: timeline.map((item, index) => index === finalText ? { type: 'text', text: answer } : item),
+    };
+  }
+
   // true means the complete answer was confirmed in the original progress message.
   async finish(answer: string) {
     const progress = this.job.progress;
@@ -100,16 +125,12 @@ export class RunProgress {
     if (progress.finalDelivery) return progress.finalDelivery === 'inline';
     const stage = this.job.canceled ? '已取消' : this.job.failed ? '失败' : '已完成';
     if (progress.stages.at(-1) !== stage) progress.stages.push(stage);
-    const view = progressView(progress);
     const placement = this.settings.answerPlacement ?? defaultFeedbackSettings.answerPlacement;
     if (placement === 'progress' && !this.job.sentChunks) {
       this.assertCurrent();
       let inline = false;
       try {
-        inline = await this.transport.updateProgress(this.job.message, progress.receipt, {
-          ...view,
-          answer,
-        });
+        inline = await this.transport.updateProgress(this.job.message, progress.receipt, this.finalView(progress, answer));
       } catch (error) {
         // Retrying an edit to the same message is safe even if the first response was lost.
         progress.finalAttempts = (progress.finalAttempts ?? 0) + 1;

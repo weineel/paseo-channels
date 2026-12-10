@@ -3,11 +3,26 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { ReactionRejectedError } from '../../server/errors.ts';
-import type { Incoming } from '../../shared/channel.ts';
+import type { Incoming, ProgressView } from '../../shared/channel.ts';
 
-test('飞书在原话题回复折叠卡片、原位更新、撤下回执，并遮蔽权限错误中的凭据', async (t) => {
+const msg: Incoming = {
+  id: 'om_event',
+  chatId: 'oc_chat',
+  threadId: 'omt_thread',
+  kind: 'group',
+  senderId: 'user',
+  mentioned: true,
+  text: 'hello',
+};
+
+const cardReceiptResponse = {
+  code: 0,
+  data: { message_id: 'om_card', chat_id: 'oc_chat', parent_id: 'om_event', thread_id: 'omt_thread' },
+};
+
+async function connectFeishu(t: TestContext, respond: () => unknown) {
   const home = mkdtempSync(join(tmpdir(), 'channel-feishu-reaction-'));
   t.mock.property(process, 'env', { ...process.env, PASEO_HOME: home });
   t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -16,12 +31,7 @@ test('飞书在原话题回复折叠卡片、原位更新、撤下回执，并�
   );
   t.mock.method(sdk.WSClient.prototype, 'start', async () => {});
   t.mock.method(sdk.WSClient.prototype, 'close', () => {});
-  const warnings: unknown[] = [];
-  t.mock.method(console, 'warn', (...args: unknown[]) => warnings.push(...args));
-
   const sent: { path: string; method?: string; timeout?: number; body: unknown }[] = [];
-  let result: unknown = { code: 0, data: { reaction_id: 'platform-reaction-id' } };
-  let reject = false;
   const defaults = sdk.defaultHttpInstance.defaults;
   const restoreAdapter = defaults.adapter;
   t.after(() => {
@@ -39,12 +49,7 @@ test('飞书在原话题回复折叠卡片、原位更新、撤下回执，并�
         timeout: config.timeout,
         body: config.data && JSON.parse(config.data),
       });
-      if (reject)
-        throw Object.assign(new Error('sensitive SDK message'), {
-          code: 'ERR_BAD_REQUEST',
-          response: { status: 403, data: { code: 99991672, msg: 'sensitive response' } },
-        });
-      data = result;
+      data = respond();
     }
     return { config, data, status: 200, statusText: 'OK', headers: {} };
   };
@@ -56,15 +61,35 @@ test('飞书在原话题回复折叠卡片、原位更新、撤下回执，并�
   );
   await transport.start();
   t.after(() => transport.stop());
-  const msg: Incoming = {
-    id: 'om_event',
-    chatId: 'oc_chat',
-    threadId: 'omt_thread',
-    kind: 'group',
-    senderId: 'user',
-    mentioned: true,
-    text: 'hello',
-  };
+  return { transport, sent };
+}
+
+const denseAnswer = '完整答复'.repeat(700);
+const denseToolCalls = {
+  calls: Array.from({ length: 12 }, (_, index) => ({
+    title: `网页搜索 · ${index + 1}`,
+    status: '已完成',
+    sources: Array.from({ length: 8 }, (_, item) => ({
+      title: item === 0 ? '[来源] <at id=all>' : `来源 ${item + 1}`,
+      url: `https://example.com/group(${index + 1})/result-${item + 1}`,
+    })),
+  })),
+  omitted: 3,
+};
+
+test('飞书在原话题回复折叠卡片、原位更新、撤下回执，并遮蔽权限错误中的凭据', async (t) => {
+  const warnings: unknown[] = [];
+  t.mock.method(console, 'warn', (...args: unknown[]) => warnings.push(...args));
+  let result: unknown = { code: 0, data: { reaction_id: 'platform-reaction-id' } };
+  let reject = false;
+  const { transport, sent } = await connectFeishu(t, () => {
+    if (reject)
+      throw Object.assign(new Error('sensitive SDK message'), {
+        code: 'ERR_BAD_REQUEST',
+        response: { status: 403, data: { code: 99991672, msg: 'sensitive response' } },
+      });
+    return result;
+  });
   assert.ok(transport.acknowledge);
   assert.deepEqual(await transport.acknowledge(msg, 'OK'), { reactionId: 'platform-reaction-id' });
   assert.deepEqual(
@@ -106,10 +131,7 @@ test('飞书在原话题回复折叠卡片、原位更新、撤下回执，并�
     '[paseo-channel] feishu reaction failed',
     '[paseo-channel] feishu reaction failed (ERR_BAD_REQUEST, 403, 99991672)',
   ]);
-  result = {
-    code: 0,
-    data: { message_id: 'om_card', chat_id: 'oc_chat', parent_id: 'om_event', thread_id: 'omt_thread' },
-  };
+  result = cardReceiptResponse;
   reject = false;
   const view = { title: '执行中', details: '已接收 → 执行中' };
   const receipt = await transport.startProgress!(msg, view);
@@ -226,18 +248,8 @@ test('飞书在原话题回复折叠卡片、原位更新、撤下回执，并�
 
   const dense = {
     ...completed,
-    answer: '完整答复'.repeat(700),
-    toolCalls: {
-      calls: Array.from({ length: 12 }, (_, index) => ({
-        title: `网页搜索 · ${index + 1}`,
-        status: '已完成',
-        sources: Array.from({ length: 8 }, (_, item) => ({
-          title: item === 0 ? '[来源] <at id=all>' : `来源 ${item + 1}`,
-          url: `https://example.com/group(${index + 1})/result-${item + 1}`,
-        })),
-      })),
-      omitted: 3,
-    },
+    answer: denseAnswer,
+    toolCalls: denseToolCalls,
   };
   assert.equal(await transport.updateProgress!(msg, receipt!, dense), true);
   const denseContent = (sent[8].body as { content: string }).content;
@@ -293,4 +305,74 @@ test('飞书在原话题回复折叠卡片、原位更新、撤下回执，并�
   await transport.stop();
   await assert.rejects(transport.acknowledge(msg, 'OK'), /连接已停止/);
   assert.equal(sent.length, 14);
+});
+
+test('飞书在同一张卡片原位更新交错的正文和工具状态', async (t) => {
+  const { transport, sent } = await connectFeishu(t, () => cardReceiptResponse);
+  const view = { title: '执行中', details: '已接收 → 执行中' };
+  const receipt = await transport.startProgress!(msg, view);
+  assert.ok(receipt);
+  const runningCall = { title: '项目搜索', status: '执行中', detail: '范围：server' };
+  const streamed: ProgressView = {
+    ...view,
+    timeline: [
+      { type: 'text', text: '\n先查找 <at id=all></at>\n' },
+      { type: 'tool', call: runningCall },
+      { type: 'text', text: '**找到结果**' },
+    ],
+  };
+  const editCard = async (progress: ProgressView) => {
+    assert.equal(await transport.updateProgress!(msg, receipt!, progress), true);
+    const edit = sent.at(-1)!;
+    assert.equal(edit.method, 'patch');
+    assert.equal(edit.path, '/open-apis/im/v1/messages/om_card');
+    return JSON.parse((edit.body as { content: string }).content).body.elements;
+  };
+  const [stage, intro, inlineTool, text, ...rest] = await editCard(streamed);
+  assert.equal(stage.text.content, '执行中');
+  assert.deepEqual(intro, { tag: 'markdown', content: '先查找 &lt;at id=all>&lt;/at>' });
+  assert.equal(inlineTool.tag, 'collapsible_panel');
+  assert.equal(inlineTool.expanded, false);
+  assert.equal(inlineTool.header.title.content, '项目搜索 · 执行中');
+  assert.equal(inlineTool.elements[0].text.content, '范围：server');
+  assert.deepEqual(text, { tag: 'markdown', content: '**找到结果**' });
+  assert.deepEqual(rest, []);
+
+  const terminal = await editCard({
+    ...streamed,
+    title: '已完成',
+    timeline: [
+      streamed.timeline![0],
+      { type: 'tool', call: { ...runningCall, status: '已完成' } },
+      streamed.timeline![2],
+    ],
+  });
+  assert.equal(terminal[0].text.content, '已完成');
+  assert.equal(terminal[2].header.title.content, '项目搜索 · 已完成');
+  assert.equal(terminal[2].element_id, inlineTool.element_id);
+  assert.deepEqual(terminal[3], text);
+  assert.equal(terminal.length, 4);
+
+  const compactTimeline = await editCard({
+    title: '已完成',
+    details: '执行中 → 已完成',
+    toolCalls: denseToolCalls,
+    answer: '回合结果',
+    timeline: [
+      { type: 'text', text: denseAnswer },
+      ...denseToolCalls.calls.map((call) => ({ type: 'tool' as const, call })),
+    ],
+  });
+  assert.equal(compactTimeline[1].tag, 'markdown');
+  assert.equal(compactTimeline[1].content === denseAnswer, true);
+  assert.equal(compactTimeline[2].elements[0].tag, 'markdown');
+  assert.deepEqual(compactTimeline.at(-1), { tag: 'markdown', content: '回合结果' });
+  const sentBeforeOversized = sent.length;
+  assert.equal(await transport.updateProgress!(msg, receipt!, {
+    ...streamed, timeline: [{ type: 'text', text: '文'.repeat(11000) }],
+  }), false);
+  assert.equal(await transport.updateProgress!(msg, receipt!, {
+    ...streamed, timeline: Array.from({ length: 200 }, () => ({ type: 'text', text: '短段落' })),
+  }), false);
+  assert.equal(sent.length, sentBeforeOversized);
 });

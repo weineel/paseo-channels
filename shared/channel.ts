@@ -52,10 +52,15 @@ export interface ProgressToolCalls {
   omitted: number;
   activeTitle?: string;
 }
+export type ProgressTimelineItem =
+  | { type: 'text'; text: string }
+  | { type: 'tool'; call: ProgressToolCall };
+
 export interface ProgressView {
   title: string;
   details: string;
   toolCalls?: ProgressToolCalls;
+  timeline?: ProgressTimelineItem[];
   answer?: string;
 }
 export type LookupProgress = (

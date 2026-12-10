@@ -149,40 +149,54 @@ function renderProgressCard(view: ProgressView, sourceLayout: 'buttons' | 'links
     elements,
   });
 
-  const answer = view.answer
-    ?.trimEnd()
-    .replace(/^\s*\n/, '')
-    // Keep model-generated Feishu mention tags as text when rendering Markdown.
-    .replace(/<\/?at(?=[\s/>])/gi, (tag) => '&lt;' + tag.slice(1));
-  const calls = view.toolCalls?.calls ?? [];
-  const rows = calls.map((call) => {
+  const markdown = (value = '') => {
+    const content = value
+      .trimEnd()
+      .replace(/^\s*\n/, '')
+      // Keep model-generated Feishu mention tags as text when rendering Markdown.
+      .replace(/<\/?at(?=[\s/>])/gi, (tag) => '&lt;' + tag.slice(1));
+    return content ? [{ tag: 'markdown', content }] : [];
+  };
+  const tool = (call: ProgressToolCall, elementId?: string) => {
     const label = `${call.title} · ${call.status}`;
     const details: object[] = call.detail ? [paragraph(call.detail)] : [];
     const sources = call.sources?.slice(0, sourcesPerCall);
     if (sources?.length) {
       details.push(sourceElements(sources, sourceLayout));
     }
-    return details.length ? panel(label, details) : paragraph(label);
-  });
-  const omitted = view.toolCalls?.omitted ?? 0;
-  if (omitted) {
-    rows.unshift(paragraph(`另有 ${omitted} 个较早的工具调用`));
+    return details.length ? panel(label, details, elementId) : paragraph(label);
+  };
+
+  const elements: object[] = [];
+  if (view.timeline?.length) {
+    elements.push(paragraph(view.title));
+    let toolNumber = 0;
+    for (const item of view.timeline) {
+      if (item.type === 'text') elements.push(...markdown(item.text));
+      else elements.push(tool(item.call, `tool_${++toolNumber}`));
+    }
+    elements.push(...markdown(view.answer));
+  } else {
+    const calls = view.toolCalls?.calls ?? [];
+    const rows = calls.map((call) => tool(call));
+    const omitted = view.toolCalls?.omitted ?? 0;
+    if (omitted) {
+      rows.unshift(paragraph(`另有 ${omitted} 个较早的工具调用`));
+    }
+    const activity = view.title === '执行中' && view.toolCalls?.activeTitle;
+    const status = calls.length
+      ? panel(view.title, [panel(`调用了 ${calls.length + omitted} 次工具`, rows, 'tools')], 'progress')
+      : paragraph(view.title);
+    elements.push(status, ...markdown(view.answer));
+    if (activity) elements.push(paragraph(activity));
   }
-  const activity = view.title === '执行中' && view.toolCalls?.activeTitle;
-  const status = calls.length
-    ? panel(view.title, [panel(`调用了 ${calls.length + omitted} 次工具`, rows, 'tools')], 'progress')
-    : paragraph(view.title);
   return {
     schema: '2.0',
     config: { update_multi: true },
     body: {
       padding: '8px 12px',
       vertical_spacing: '4px',
-      elements: [
-        status,
-        ...(answer ? [{ tag: 'markdown', content: answer }] : []),
-        ...(activity ? [paragraph(activity)] : []),
-      ],
+      elements,
     },
   };
 }
@@ -193,20 +207,25 @@ function countCardElements(value: object): number {
     .reduce((count, child) => count + countCardElements(child), 0);
 }
 
-function progressCard(view: ProgressView) {
-  const card = renderProgressCard(view, 'buttons');
+function serializeProgressCard(card: ReturnType<typeof renderProgressCard>) {
+  if (countCardElements(card) > maxProgressCardElements) return;
   const content = JSON.stringify(card);
-  if (!view.toolCalls?.calls.some((call) => call.sources?.length) ||
-    (Buffer.byteLength(content) <= maxProgressCardBytes && countCardElements(card) <= maxProgressCardElements)) {
-    return content;
-  }
+  if (Buffer.byteLength(content) <= maxProgressCardBytes) return content;
+}
+
+function progressCard(view: ProgressView) {
+  const content = serializeProgressCard(renderProgressCard(view, 'buttons'));
+  if (content) return content;
+  const hasSources = view.timeline?.length
+    ? view.timeline.some((item) => item.type === 'tool' && item.call.sources?.length)
+    : view.toolCalls?.calls.some((call) => call.sources?.length);
+  if (!hasSources) return;
 
   // Pack sources into fewer card elements, then shorten each list if the card is still too large.
-  for (const sourcesPerCall of [maxProgressSources, 4, 2, 1]) {
-    const compact = JSON.stringify(renderProgressCard(view, 'links', sourcesPerCall));
-    if (Buffer.byteLength(compact) <= maxProgressCardBytes) return compact;
+  for (const sourcesPerCall of [maxProgressSources, 4, 2, 1, 0]) {
+    const compact = serializeProgressCard(renderProgressCard(view, 'links', sourcesPerCall));
+    if (compact) return compact;
   }
-  return JSON.stringify(renderProgressCard(view, 'links', 0));
 }
 
 // SDK errors include the raw HTTP request. Report only adapter-owned status.
@@ -461,7 +480,7 @@ export const feishu: ChannelAdapter = {
       },
       async startProgress(message, view) {
         const content = progressCard(view);
-        if (Buffer.byteLength(content) > maxProgressCardBytes) return undefined;
+        if (!content) return undefined;
         const { data } = replyPayload(message, 'interactive', content, 'progress', 0);
         const result = await messageRequest<FeishuReplyReceipt>(
           'POST',
@@ -475,7 +494,7 @@ export const feishu: ChannelAdapter = {
       async updateProgress(message, receipt, view) {
         if (receipt.chatId && receipt.chatId !== message.chatId) return false;
         const content = progressCard(view);
-        if (Buffer.byteLength(content) > maxProgressCardBytes) return false;
+        if (!content) return false;
         await messageRequest('PATCH', encodeURIComponent(receipt.messageId), { content });
         return true;
       },

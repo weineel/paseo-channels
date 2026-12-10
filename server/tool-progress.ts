@@ -1,6 +1,8 @@
 import { isAbsolute, relative, sep } from 'node:path';
 import type { PaseoAgentHandle } from '@getpaseo/client';
-import { maxProgressSources, type ProgressToolCall, type ProgressToolCalls } from '../shared/channel.ts';
+import {
+  maxProgressSources, type ProgressTimelineItem, type ProgressToolCall, type ProgressToolCalls,
+} from '../shared/channel.ts';
 
 type Entries = Awaited<ReturnType<PaseoAgentHandle['timeline']['refetch']>>['entries'];
 type ToolCall = Extract<Entries[number]['item'], { type: 'tool_call' }>;
@@ -80,6 +82,27 @@ export function collectToolCalls(entries: Entries) {
     calls.set(item.callId, item);
   }
   return [...calls.values()];
+}
+
+export function describeProgressTimeline(entries: Entries, calls: ToolCall[], cwd?: string) {
+  const summaries = new Map<string, ProgressToolCall>();
+  calls.forEach((call, index) => {
+    if (call.callId) summaries.set(call.callId, publicToolCall(call, index + 1, cwd));
+  });
+
+  const timeline: ProgressTimelineItem[] = [];
+  for (const { item } of entries) {
+    if (item.type === 'assistant_message' && item.text.trim()) {
+      timeline.push({ type: 'text', text: item.text });
+    }
+    if (item.type === 'tool_call' && item.callId && Object.hasOwn(toolStates, item.status)) {
+      const summary = summaries.get(item.callId);
+      if (!summary) continue;
+      timeline.push({ type: 'tool', call: summary });
+      summaries.delete(item.callId);
+    }
+  }
+  return timeline;
 }
 
 export function restoreToolProgress(tools: string): ProgressToolCalls {

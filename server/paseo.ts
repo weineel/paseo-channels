@@ -16,9 +16,9 @@ import {
   type PaseoAgent,
 } from '@getpaseo/client';
 import { createHostClient } from '@getpaseo/client/node';
-import type { ProgressToolCalls } from '../shared/channel.ts';
+import type { ProgressTimelineItem, ProgressToolCalls } from '../shared/channel.ts';
 import type { Catalog, Launch, Options, Route } from '../shared/model.ts';
-import { collectToolCalls, describeToolProgress } from './tool-progress.ts';
+import { collectToolCalls, describeProgressTimeline, describeToolProgress } from './tool-progress.ts';
 
 const exec = promisify(execFile);
 const quiet = { debug() {}, info() {}, warn() {}, error() {} };
@@ -30,8 +30,14 @@ export interface RunOptions {
   turnId?: string;
   projectWorkspaceId?: string;
   includeToolDetails?: boolean;
+  includeTimeline?: boolean;
   onTurnKnown?(turnId: string): void;
-  onProgress?(stage: '执行中' | '等待批准' | undefined, tools: string, toolCalls?: ProgressToolCalls): Promise<void>;
+  onProgress?(
+    stage: '执行中' | '等待批准' | undefined,
+    tools: string,
+    toolCalls?: ProgressToolCalls,
+    timeline?: ProgressTimelineItem[],
+  ): Promise<void>;
   assertCurrent?(): void;
   beforeSubmit?(): void;
 }
@@ -264,7 +270,7 @@ async function readTurn(
         seen: true,
         turnId: source.turnId,
         unresolvedError,
-        calls: collectToolCalls(turn),
+        entries: turn,
         latestTurn:
           accumulated.findLast((e) => e.turnId || e.item.type === 'user_message')?.turnId ===
           source.turnId,
@@ -591,27 +597,33 @@ export class PaseoHost {
             const ownActive = activeId === turnId;
             const waiting = ownActive && pendingApproval;
             const canceled = () => canceledTurns.has(turnId) || this.#wasCanceled?.(agentId, turnId);
+            const settled = snapshot && (!running || otherTurn);
+            const hostError = settled && observation.latestTurn && !otherTurn && snapshot.status === 'error';
             let stage: '执行中' | '等待批准' | undefined;
             if (ownActive && !canceled()) stage = waiting ? '等待批准' : '执行中';
             if (options.onProgress) {
+              const entries = observation.entries ?? [];
+              const calls = collectToolCalls(entries);
               const { tools, toolCalls } = describeToolProgress(
-                observation.calls ?? [], options.includeToolDetails, snapshot?.cwd,
+                calls, options.includeToolDetails, snapshot?.cwd,
               );
-              if (toolCalls) await options.onProgress(stage, tools, toolCalls);
+              const confirmedReply = settled && !hostError && !observation.unresolvedError && observation.text;
+              if (options.includeTimeline && !canceled() && (stage || confirmedReply)) {
+                // The host already projects consecutive text deltas into complete rows.
+                const timeline = describeProgressTimeline(entries, toolCalls ? calls : [], snapshot?.cwd);
+                await options.onProgress(stage, tools, toolCalls, timeline);
+              } else if (toolCalls) await options.onProgress(stage, tools, toolCalls);
               else await options.onProgress(stage, tools);
             }
             if (canceled()) throw new CanceledTurnError('本轮已取消。', turnId);
             if (waiting) return { ...permissionReply, turnId };
-          }
-
-          if (turnId && snapshot && (!running || otherTurn)) {
-            if (observation.latestTurn && !otherTurn && snapshot.status === 'error') {
-              throw new ActionError('Paseo 回合失败，请在 Paseo 查看详情。', turnId);
+            if (settled) {
+              if (hostError) throw new ActionError('Paseo 回合失败，请在 Paseo 查看详情。', turnId);
+              if (observation.unresolvedError) {
+                throw new ActionError('原回合出现异常，未能确认最终答复，请在 Paseo 核对。', turnId);
+              }
+              if (observation.text) return { text: observation.text, turnId };
             }
-            if (observation.unresolvedError) {
-              throw new ActionError('原回合出现异常，未能确认最终答复，请在 Paseo 核对。', turnId);
-            }
-            if (observation.text) return { text: observation.text, turnId };
           }
           // Queue acknowledgment, provider user row, turn ID and final text can
           // arrive in separate snapshots. Give quiet timelines time to settle.

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { PaseoHost } from '../server/paseo.ts';
 import { ActionError, ArchivedProjectWorkspaceError, CanceledTurnError, RouteReviewError } from '../server/errors.ts';
-import type { ProgressToolCalls } from '../shared/channel.ts';
+import type { ProgressTimelineItem, ProgressToolCalls } from '../shared/channel.ts';
 import type { Route } from '../shared/model.ts';
 
 test('回复一个已完成的 IM 消息时只取该回合的最终答复', async () => {
@@ -157,6 +157,93 @@ test('飞书进度按发生顺序显示可以区分的搜索动作和最终状�
     ],
     omitted: 0,
   }]]);
+});
+
+test('回合快照按原位置流式更新助手文字和工具状态，仅包含归属本轮的公开内容', async () => {
+  const assistant = (text: string, turnId = 'owned') => ({
+    turnId, item: { type: 'assistant_message', text },
+  });
+  const tool = (status: string) => ({
+    turnId: 'owned', item: { type: 'tool_call', name: 'search', callId: 'a', status,
+      detail: { type: 'search', toolName: 'web_search', query: '帮助文档', content: '内部工具输出' } },
+  });
+  const user = { turnId: 'owned', item: { type: 'user_message', clientMessageId: 'm', text: '请求' } };
+  const reasoning = { turnId: 'owned', item: { type: 'reasoning', text: '内部推理' } };
+  const pages = [
+    [user, assistant('我先查'), tool('running'), reasoning],
+    [user, assistant('我先查文档。'), tool('running'), reasoning, assistant('可以'), tool('completed')],
+    [user, assistant('我先查文档。'), tool('completed'), assistant('可以使用流式卡片。'), assistant('其他回合的文本', 'foreign')],
+  ];
+  let reads = 0;
+  const api = { agents: { ref: () => ({ timeline: { refetch: async () => ({
+    entries: pages[reads++],
+    hasOlder: false,
+    agent: reads < pages.length ? { status: 'running', activeTurn: { turnId: 'owned' } } : { status: 'idle' },
+  }) } }) } };
+  const snapshots: Array<{ stage?: string; timeline?: ProgressTimelineItem[] }> = [];
+  const answer = await new PaseoHost({ api: api as never }).run('agent', 'm', '请求', true, {
+    includeToolDetails: true,
+    includeTimeline: true,
+    onProgress: async (stage, _tools, _calls, timeline) => { snapshots.push({ stage, timeline }); },
+  });
+  const text = (value: string) => ({ type: 'text', text: value });
+  const search = (status: string) => ({ type: 'tool', call: { title: '网页搜索 · 帮助文档', status } });
+  assert.deepEqual(snapshots, [
+    { stage: '执行中', timeline: [text('我先查'), search('执行中')] },
+    { stage: '执行中', timeline: [text('我先查文档。'), search('已完成'), text('可以')] },
+    { stage: undefined, timeline: [text('我先查文档。'), search('已完成'), text('可以使用流式卡片。')] },
+  ]);
+  assert.deepEqual(answer, { text: '可以使用流式卡片。', turnId: 'owned' });
+});
+
+test('首次读到失败的回合时不下发未确认的助手文本', async () => {
+  const page = {
+    agent: { status: 'error' },
+    hasOlder: false,
+    entries: [
+      { turnId: 'owned', item: { type: 'user_message', clientMessageId: 'm', text: '请求' } },
+      { turnId: 'owned', item: { type: 'assistant_message', text: '未确认的答复' } },
+    ],
+  };
+  const api = { agents: { ref: () => ({ timeline: { refetch: async () => page } }) } };
+  const snapshots: (ProgressTimelineItem[] | undefined)[] = [];
+  await assert.rejects(new PaseoHost({ api: api as never }).run('agent', 'm', '请求', true, {
+    includeTimeline: true,
+    onProgress: async (_stage, _tools, _calls, timeline) => { snapshots.push(timeline); },
+  }), /回合失败/);
+  assert.deepEqual(snapshots, [undefined]);
+});
+
+test('插入更多工具时，较早的工具仍在原位置更新状态', async () => {
+  const user = { turnId: 'owned', item: { type: 'user_message', clientMessageId: 'm', text: '请求' } };
+  const assistant = (text: string) => ({ turnId: 'owned', item: { type: 'assistant_message', text } });
+  const tool = (callId: string, status: string) => ({
+    turnId: 'owned', item: { type: 'tool_call', callId, name: 'search', status,
+      detail: { type: 'search', toolName: 'web_search', query: `文档 ${callId}` } },
+  });
+  const laterTools = Array.from({ length: 12 }, (_, index) => tool(`${index + 2}`, 'completed'));
+  let reads = 0;
+  const api = { agents: { ref: () => ({ timeline: { refetch: async () => {
+    const done = ++reads > 1;
+    return {
+      entries: [user, assistant('开始搜索'), tool('1', 'running'), ...laterTools,
+        ...(done ? [assistant('完成搜索'), tool('1', 'completed')] : [])],
+      hasOlder: false,
+      agent: done ? { status: 'idle' } : { status: 'running', activeTurn: { turnId: 'owned' } },
+    };
+  } } }) } };
+  const snapshots: (ProgressTimelineItem[] | undefined)[] = [];
+  await new PaseoHost({ api: api as never }).run('agent', 'm', '请求', true, {
+    includeToolDetails: true,
+    includeTimeline: true,
+    onProgress: async (_stage, _tools, _calls, timeline) => { snapshots.push(timeline); },
+  });
+  const firstTool = { type: 'tool', call: { title: '网页搜索 · 文档 1', status: '执行中' } };
+  assert.deepEqual(snapshots[0]?.[0], { type: 'text', text: '开始搜索' });
+  assert.deepEqual(snapshots[0]?.[1], firstTool);
+  assert.deepEqual(snapshots[1]?.[1], { ...firstTool, call: { ...firstTool.call, status: '已完成' } });
+  assert.equal(snapshots[1]?.filter((item) => item.type === 'tool').length, 13);
+  assert.deepEqual(snapshots[1]?.at(-1), { type: 'text', text: '完成搜索' });
 });
 
 test('飞书只从对应网页搜索展示最早的八条可公开且不重复的来源', async () => {
