@@ -21,6 +21,7 @@ import {
   feishuPermissionRpc,
   listRpc,
   optionsRpc,
+  ownerNameRpc,
   pairRpc,
   removeRpc,
   saveRpc,
@@ -140,9 +141,16 @@ function Pairing({
 }) {
   const { t, locale } = useSettingsTranslation();
   const [copyFailed, setCopyFailed] = useState(false);
+  const getOwnerName = useRpc(ownerNameRpc);
+  const lookupId = bot?.channel === 'feishu' && bot.status === 'online' && bot.owner ? bot.id : undefined;
+  const loadOwnerName = useCallback(() => getOwnerName({ id: lookupId! }), [getOwnerName, lookupId]);
+  const owner = useResource(lookupId ? loadOwnerName : null).data?.owner;
   const ticket = result?.ticket;
   const error = ticket && copyFailed ? 'copyCodeFailed' : result?.error;
-  if (bot?.owner) return <SettingsRow label={t('pairedOwner')} hint={bot.owner} />;
+  if (bot?.owner) {
+    const hint = owner?.id === bot.owner ? `${owner.name} · ${bot.owner}` : bot.owner;
+    return <SettingsRow label={t('pairedOwner')} hint={hint} />;
+  }
   return (
     <>
       <SettingsAction

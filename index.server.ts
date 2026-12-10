@@ -6,6 +6,7 @@ import {
   feishuPermissionRpc,
   listRpc,
   optionsRpc,
+  ownerNameRpc,
   pairRpc,
   recentSendersRpc,
   removeRpc,
@@ -28,6 +29,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(listRpc, () => bridge.list());
   server.handle(discoveriesRpc, ({ id, includeConfigured }) => bridge.discoveries(id, includeConfigured));
   server.handle(recentSendersRpc, ({ id, includeNames }) => bridge.recentSenders(id, includeNames));
+  server.handle(ownerNameRpc, async ({ id }) => ({ owner: await bridge.ownerName(id) }));
   server.handle(feishuPermissionRpc, ({ id }) => ({ url: bridge.feishuPermissionUrl(id) }));
   server.handle(pairRpc, ({ id }) => store.pair(id));
   server.handle(saveRpc, async (input) => ({

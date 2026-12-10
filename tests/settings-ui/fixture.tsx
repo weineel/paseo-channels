@@ -7,7 +7,7 @@ import {
 import type { PluginSurfaceProps } from '@getpaseo/plugin/client';
 import { ChannelSettings } from '../../client/settings.tsx';
 import { connection, type Catalog, type PublicConnection } from '../../shared/model.ts';
-import { discoveriesRpc, feishuPermissionRpc, pairRpc, recentSendersRpc, saveRpc, removeRpc } from '../../shared/rpc.ts';
+import { discoveriesRpc, feishuPermissionRpc, ownerNameRpc, pairRpc, recentSendersRpc, saveRpc, removeRpc } from '../../shared/rpc.ts';
 import { feishuPermissionUrl } from '../../shared/feishu-permissions.ts';
 
 const rows = new Map<string, PublicConnection>();
@@ -154,6 +154,11 @@ async function invoke(method: string, input: unknown) {
     }
     case 'connections.list':
       return [...rows.values()];
+    case ownerNameRpc.name: {
+      const { id } = ownerNameRpc.input.parse(input);
+      const ownerId = rows.get(id)?.owner;
+      return ownerId && root.dataset.ownerName ? { owner: { id: ownerId, name: root.dataset.ownerName } } : {};
+    }
     case feishuPermissionRpc.name: {
       const { id } = feishuPermissionRpc.input.parse(input);
       if (id !== 'private-test') throw new Error('Unexpected connection');

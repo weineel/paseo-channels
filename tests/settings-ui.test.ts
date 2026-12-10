@@ -118,6 +118,24 @@ test('saved Feishu connections can request permissions without refilling credent
   }
 });
 
+test('Feishu pairing shows the owner name next to the ID and falls back to the ID', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'feishu-private-access', 'en');
+    const edit = page.getByRole('button', { name: 'Edit', exact: true });
+    await edit.click();
+    await expect(page.getByText('Paired owner ou_owner', { exact: true })).toBeVisible();
+
+    await page.getByRole('button', { name: 'Back to connections', exact: true }).first().click();
+    await page.locator('#root').evaluate((root: HTMLElement) => { root.dataset.ownerName = '李同事'; });
+    await edit.click();
+    await expect(page.getByText('Paired owner 李同事 · ou_owner', { exact: true })).toBeVisible();
+    assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
+
 test('Feishu direct message rules can choose or edit a recent sender and warn about existing chat history', async () => {
   const browser = await chromium.launch();
   try {

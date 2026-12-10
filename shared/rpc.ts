@@ -27,6 +27,11 @@ export const pairRpc = defineRpc({
   input: byId,
   output: z.object({ code: z.string(), expiresAt: z.number() }),
 });
+export const ownerNameRpc = defineRpc({
+  name: 'connections.owner-name',
+  input: byId,
+  output: z.object({ owner: z.object({ id: z.string(), name: z.string() }).optional() }),
+});
 export const feishuPermissionRpc = defineRpc({
   name: 'connections.feishu-permissions',
   input: byId,

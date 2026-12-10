@@ -59,6 +59,17 @@ export class Bridge {
   list(): PublicConnection[] {
     return this.store.list().map((c) => this.liveConnection(c));
   }
+  async ownerName(id: string) {
+    const entry = this.live.get(id);
+    if (this.stopped || entry?.status !== 'online') return;
+    const connection = this.store.list().find((item) => item.id === id);
+    if (connection?.channel !== 'feishu' || !connection.owner) return;
+
+    const ownerId = connection.owner;
+    const name = (await entry.transport.senderName?.(ownerId).catch(() => undefined))?.trim();
+    if (this.stopped || this.live.get(id) !== entry || entry.status !== 'online') return;
+    if (name && name !== ownerId) return { id: ownerId, name };
+  }
   feishuPermissionUrl(id: string) {
     const connection = this.store.list().find((item) => item.id === id);
     if (connection?.channel !== 'feishu') return '';

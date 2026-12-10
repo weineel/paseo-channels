@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { PluginServerContext } from '@getpaseo/plugin/server';
 import type { ChannelAdapter, Incoming } from '../../shared/channel.ts';
-import { discoveriesRpc, pairRpc, recentSendersRpc, saveRpc } from '../../shared/rpc.ts';
+import { discoveriesRpc, ownerNameRpc, pairRpc, recentSendersRpc, saveRpc } from '../../shared/rpc.ts';
 
 test('刷新最近的飞书群会解析尚未启用的群，权限不足时保留群 ID', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'channel-discoveries-'));
@@ -28,6 +28,7 @@ test('刷新最近的飞书群会解析尚未启用的群，权限不足时保�
   const lookups: string[] = [];
   const senderLookups: string[] = [];
   const replies: string[] = [];
+  let denyOwnerName = false;
   let emit: (message: Incoming) => Promise<void> = async () => { throw new Error('transport missing'); };
   t.mock.property(adapters, 'feishu', {
     create(credentials, receive, status) {
@@ -45,8 +46,9 @@ test('刷新最近的飞书群会解析尚未启用的群，权限不足时保�
         },
         async senderName(senderId: string) {
           senderLookups.push(senderId);
+          if (senderId === 'owner' && !denyOwnerName) return ' 李同事 ';
           if (senderId === 'alice') return ' Alice Chen ';
-          if (senderId === 'bob') throw new Error(`permission denied: ${secret}`);
+          if (senderId === 'bob' || senderId === 'owner') throw new Error(`permission denied: ${secret}`);
         },
       };
     },
@@ -74,6 +76,7 @@ test('刷新最近的飞书群会解析尚未启用的群，权限不足时保�
     expectedRevision: null,
     credentials: { appId: 'fixture-app', appSecret: secret },
   });
+  assert.equal(ownerNameRpc.output.parse(await invoke(ownerNameRpc.name, { id: bot })).owner, undefined);
   const { code } = pairRpc.output.parse(await invoke(pairRpc.name, { id: bot }));
   await emit({ id: 'pair', chatId: 'private', senderId: 'owner', kind: 'dm', mentioned: false, text: code });
   for (const [id, chatId, senderId] of [
@@ -139,6 +142,11 @@ test('刷新最近的飞书群会解析尚未启用的群，权限不足时保�
   assert.deepEqual(senderLookups.sort(), ['alice', 'bob', 'carol']);
   assert.deepEqual(await invoke(recentSendersRpc.name, { id: 'another-bot' }), []);
   assert.doesNotMatch(JSON.stringify(senders), /fixture-secret|fixture message|owner/);
+  assert.deepEqual(ownerNameRpc.output.parse(await invoke(ownerNameRpc.name, { id: bot })).owner, {
+    id: 'owner', name: '李同事',
+  });
+  denyOwnerName = true;
+  assert.equal(ownerNameRpc.output.parse(await invoke(ownerNameRpc.name, { id: bot })).owner, undefined);
   assert.equal(resolve.mock.callCount(), 0);
   assert.equal(run.mock.callCount(), 0);
   assert.deepEqual(replies, ['pair']);
