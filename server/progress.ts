@@ -107,15 +107,12 @@ export class RunProgress {
   }
 
   private finalView(progress: JobProgress, answer: string): ProgressView {
-    const view = progressView(progress);
-    const timeline = this.job.failed ? undefined : progress.timeline;
-    const finalText = timeline?.findLastIndex((item) => item.type === 'text') ?? -1;
-    if (!timeline || finalText < 0) return { ...view, answer };
-    // Delivery can add a workspace notice. Use the completed reply in the same text position.
-    return {
-      ...view,
-      timeline: timeline.map((item, index) => index === finalText ? { type: 'text', text: answer } : item),
-    };
+    const view = { ...progressView(progress), answer };
+    if (this.job.failed || !progress.timeline) return view;
+    // The final assistant row is delivered in `answer`, which may also include a workspace notice.
+    const finalText = progress.timeline.findLastIndex((item) => item.type === 'text');
+    const timeline = progress.timeline.filter((_, index) => index !== finalText);
+    return timeline.length ? { ...view, timeline } : view;
   }
 
   // true means the complete answer was confirmed in the original progress message.

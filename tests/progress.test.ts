@@ -90,8 +90,7 @@ test('飞书原进度卡交错显示正文和工具，独立答复与回退仍�
         async updateProgress(_message, receipt, view) {
           assert.equal(receipt.messageId, `${id}-card`);
           state.views.push(view);
-          return id !== 'fallback' || view.title !== '已完成' ||
-            !(view.answer || view.timeline?.some((block) => block.type === 'text' && block.text === answer));
+          return id !== 'fallback' || view.title !== '已完成' || view.answer === undefined;
         },
         async reply(_message, text) { state.replies.push(text); },
       };
@@ -140,11 +139,12 @@ test('飞书原进度卡交错显示正文和工具，独立答复与回退仍�
     [firstText], [firstText, runningTool], [firstText, completedTool, partialText],
   ]);
   assert.equal(inline.views.at(-1)?.title, '已完成');
-  assert.deepEqual(inline.views.at(-1)?.timeline, [firstText, completedTool, finalText]);
-  assert.equal(inline.views.at(-1)?.answer, undefined);
+  assert.deepEqual(inline.views.at(-1)?.timeline, [firstText, completedTool]);
+  assert.equal(inline.views.at(-1)?.answer, answer);
   assert.deepEqual(inline.replies, []);
 
-  assert.deepEqual(states.get('stages')?.views.at(-1)?.timeline, [firstText, finalText]);
+  assert.deepEqual(states.get('stages')?.views.at(-1)?.timeline, [firstText]);
+  assert.equal(states.get('stages')?.views.at(-1)?.answer, answer);
   assert.deepEqual(states.get('disabled'), { cards: [], views: [], replies: [answer] });
   const separate = states.get('separate')!;
   assert.ok(separate.views.every((view) => !view.timeline && !view.answer));

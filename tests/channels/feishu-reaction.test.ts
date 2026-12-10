@@ -307,7 +307,7 @@ test('飞书在原话题回复折叠卡片、原位更新、撤下回执，并�
   assert.equal(sent.length, 14);
 });
 
-test('飞书在同一张卡片原位更新交错的正文和工具状态', async (t) => {
+test('飞书在同一张卡片流式更新并折叠已完成的执行过程', async (t) => {
   const { transport, sent } = await connectFeishu(t, () => cardReceiptResponse);
   const view = { title: '执行中', details: '已接收 → 执行中' };
   const receipt = await transport.startProgress!(msg, view);
@@ -338,20 +338,28 @@ test('飞书在同一张卡片原位更新交错的正文和工具状态', async
   assert.deepEqual(text, { tag: 'markdown', content: '**找到结果**' });
   assert.deepEqual(rest, []);
 
-  const terminal = await editCard({
+  const [completedProcess, finalAnswer, ...afterAnswer] = await editCard({
     ...streamed,
     title: '已完成',
     timeline: [
       streamed.timeline![0],
       { type: 'tool', call: { ...runningCall, status: '已完成' } },
-      streamed.timeline![2],
+      { type: 'tool', call: { title: '执行命令', status: '已完成' } },
     ],
+    answer: '**找到结果**',
   });
-  assert.equal(terminal[0].text.content, '已完成');
-  assert.equal(terminal[2].header.title.content, '项目搜索 · 已完成');
-  assert.equal(terminal[2].element_id, inlineTool.element_id);
-  assert.deepEqual(terminal[3], text);
-  assert.equal(terminal.length, 4);
+  assert.equal(completedProcess.tag, 'collapsible_panel');
+  assert.equal(completedProcess.header.title.content, '已完成');
+  assert.equal(completedProcess.expanded, false);
+  assert.equal(completedProcess.elements.length, 3);
+  const [completedIntro, completedTool, completedCommand] = completedProcess.elements;
+  assert.deepEqual(completedIntro, intro);
+  assert.equal(completedTool.tag, 'collapsible_panel');
+  assert.equal(completedTool.header.title.content, '项目搜索 · 已完成');
+  assert.equal(completedTool.element_id, inlineTool.element_id);
+  assert.equal(completedCommand.text.content, '执行命令 · 已完成');
+  assert.deepEqual(finalAnswer, text);
+  assert.deepEqual(afterAnswer, []);
 
   const compactTimeline = await editCard({
     title: '已完成',
@@ -363,13 +371,13 @@ test('飞书在同一张卡片原位更新交错的正文和工具状态', async
       ...denseToolCalls.calls.map((call) => ({ type: 'tool' as const, call })),
     ],
   });
-  assert.equal(compactTimeline[1].tag, 'markdown');
-  assert.equal(compactTimeline[1].content === denseAnswer, true);
-  assert.equal(compactTimeline[2].elements[0].tag, 'markdown');
+  assert.equal(compactTimeline[0].elements[0].tag, 'markdown');
+  assert.equal(compactTimeline[0].elements[0].content === denseAnswer, true);
+  assert.equal(compactTimeline[0].elements[1].elements[0].tag, 'markdown');
   assert.deepEqual(compactTimeline.at(-1), { tag: 'markdown', content: '回合结果' });
   const sentBeforeOversized = sent.length;
   assert.equal(await transport.updateProgress!(msg, receipt!, {
-    ...streamed, timeline: [{ type: 'text', text: '文'.repeat(11000) }],
+    ...streamed, title: '已完成', answer: '**找到结果**', timeline: [{ type: 'text', text: '文'.repeat(11000) }],
   }), false);
   assert.equal(await transport.updateProgress!(msg, receipt!, {
     ...streamed, timeline: Array.from({ length: 200 }, () => ({ type: 'text', text: '短段落' })),

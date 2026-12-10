@@ -169,11 +169,16 @@ function renderProgressCard(view: ProgressView, sourceLayout: 'buttons' | 'links
 
   const elements: object[] = [];
   if (view.timeline?.length) {
-    elements.push(paragraph(view.title));
+    const rows: object[] = [];
     let toolNumber = 0;
     for (const item of view.timeline) {
-      if (item.type === 'text') elements.push(...markdown(item.text));
-      else elements.push(tool(item.call, `tool_${++toolNumber}`));
+      if (item.type === 'text') rows.push(...markdown(item.text));
+      else rows.push(tool(item.call, `tool_${++toolNumber}`));
+    }
+    if (view.answer !== undefined && rows.length) {
+      elements.push(panel(view.title, rows, 'progress'));
+    } else {
+      elements.push(paragraph(view.title), ...rows);
     }
     elements.push(...markdown(view.answer));
   } else {
