@@ -28,7 +28,7 @@ paseo plugin ls paseo-channel --home "$channels_daemon_home" --json
 ```sh
 paseo plugin disable paseo-channel --home "$channels_daemon_home"
 node scripts/migrate-paseo-channels.ts --home "$channels_daemon_home"
-paseo plugin install git:weineel/paseo-channels --ref v0.1.0 --home "$channels_daemon_home"
+paseo plugin install git:weineel/paseo-channels --ref v0.2.0 --home "$channels_daemon_home"
 paseo plugin ls paseo-channels --home "$channels_daemon_home"
 ```
 
