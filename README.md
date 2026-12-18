@@ -62,6 +62,10 @@ paseo plugin ls paseo-channels --home "$channels_daemon_home"
 
 Telegram 可点击进度标题查看详情。Discord 的「查看进度」按钮向点击者展示详情。钉钉可填写进度卡片模板 ID 来启用互动卡片，留空时发送文字进度和单独的最终答复。[钉钉卡片模板配置](docs/dingtalk-progress.md)
 
+## 创建新机器人
+
+新建或复制连接时点击「创建新机器人」。飞书可扫码或点击授权链接，确认后自动填入凭据。请核对平台实际批准的权限和事件订阅。Telegram 扫码或点击链接后向 BotFather 发送 `/newbot`。钉钉和 Discord 打开开发者平台创建，和 Telegram 一样需手动粘贴凭据。回到设置页后点击保存。已保存的连接可先复制再创建新机器人。
+
 ## 配置其他渠道
 
 每个机器人在插件设置页各建一条连接。启用后先私聊发送该连接的配对码，再添加要使用的群或频道。
@@ -71,3 +75,7 @@ Telegram 可点击进度标题查看详情。Discord 的「查看进度」按钮
 | 钉钉 | 为企业内部应用添加机器人能力，选择 Stream 模式，发布到测试用户可用的范围。在插件中填写 Client ID 与 Client Secret。把机器人添加到目标群。使用长期会话或过期会话链接时，应用需具备相应的机器人发消息权限。[机器人文档](https://open.dingtalk.com/document/development/robot-overview) |
 | Discord | 在 Developer Portal 创建应用和 Bot，取得 Bot Token。把机器人安装到服务器，授予目标频道的查看、发送消息、读取消息历史权限。需要在线程中使用时，还需允许在线程内发送消息。私聊与显式 @ 的消息可通过标准 Gateway intents 接收。[Gateway 文档](https://docs.discord.com/developers/events/gateway#message-content-intent) |
 | Telegram | 通过 BotFather 创建机器人，复制 Bot Token。插件使用长轮询，接入前请确认该机器人没有正在使用的 webhook 或另一套轮询程序。群里用普通文字 @ 触发时，在 BotFather 关闭该机器人的群隐私模式并按提示重新入群，或使用已有群管理权限的机器人。插件只接纳指定群中获准成员对它的 @。[Telegram Bot FAQ](https://core.telegram.org/bots/faq) |
+
+## 开发
+
+[新增渠道开发指引](docs/adding-a-channel.md)

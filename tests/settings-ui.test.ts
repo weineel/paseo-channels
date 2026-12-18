@@ -1274,3 +1274,88 @@ test('enabled groups display names with ID fallback and keep manually configured
     await browser.close();
   }
 });
+
+test('create bot is available only in new and copied drafts', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'copy-connections', 'zh-CN', { surface: 'workspace' });
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const create = button('创建新机器人');
+    await expect(create).toHaveCount(0);
+    await button('复制 项目答疑').click();
+    await expect(create).toBeVisible();
+    await button('保存连接').click();
+    await expect(create).toHaveCount(0);
+    await button('新建连接').click();
+    await expect(create).toBeVisible();
+  } finally {
+    await browser.close();
+  }
+});
+
+test('create bot opens the selected platform and preserves existing draft tokens', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser);
+    page.setDefaultTimeout(3000);
+    await page.getByRole('button', { name: '新建连接', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    for (const [channel, url] of [
+      ['discord', 'https://discord.com/developers/applications'],
+      ['dingtalk', 'https://open-dev.dingtalk.com/'],
+      ['telegram', 'https://t.me/BotFather'],
+    ]) {
+      await page.getByLabel('渠道', { exact: true }).selectOption(channel);
+      const field = page.getByLabel(channel === 'dingtalk' ? 'Client Secret' : 'Bot Token');
+      await field.fill('keep-me');
+      await page.getByRole('button', { name: '创建新机器人' }).click();
+      await dialog.getByRole('button', { name: '继续创建' }).click();
+      await dialog.getByRole('button', { name: '前往创建' }).click();
+      await expect(page.locator('#root')).toHaveAttribute('data-external-url', url);
+      await expect(dialog.getByRole('img')).toHaveCount(channel === 'telegram' ? 1 : 0);
+      await page.keyboard.press('Escape');
+      await expect(field).toHaveValue('keep-me');
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
+test('create bot retries expired Feishu codes and fills only the active draft without saving', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser);
+    page.setDefaultTimeout(3000);
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const root = page.locator('#root');
+    const dialog = page.getByRole('dialog');
+    await button('新建连接').click();
+    await page.getByLabel('连接名称', { exact: true }).fill('研发');
+    await page.getByLabel('App ID').fill('old');
+    await button('创建新机器人').click();
+    await button('继续创建').click();
+    await expect(dialog.getByRole('img')).toBeVisible();
+    await button('前往创建').click();
+    await expect(root).toHaveAttribute('data-external-url', 'https://accounts.feishu.cn/test');
+    await root.dispatchEvent('expired_token');
+    await expect(dialog).toContainText('已过期');
+    await expect(page.getByLabel('App ID')).toHaveValue('old');
+    await button('重试').click();
+    await expect(dialog.getByRole('img')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await root.dispatchEvent('authorize');
+    await expect(page.getByLabel('App ID')).toHaveValue('old');
+    await button('创建新机器人').click();
+    await button('继续创建').click();
+    await expect(dialog.getByRole('img')).toBeVisible();
+    await root.dispatchEvent('authorize');
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByLabel('App ID')).toHaveValue('cli_new');
+    await expect(page.getByLabel('App Secret')).toHaveValue('synthetic');
+    await expect(root).not.toHaveAttribute('data-rpc-mutations');
+    await expect(root).toHaveAttribute('data-preset', '研发');
+    assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});

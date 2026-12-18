@@ -11,7 +11,8 @@ import type {
 } from '@getpaseo/plugin/client';
 import contribute from '../../index.client.tsx';
 import { connection, type Catalog, type PublicConnection } from '../../shared/model.ts';
-import { discoveriesRpc, feishuPermissionRpc, ownerNameRpc, pairRpc, recentSendersRpc, saveRpc, removeRpc } from '../../shared/rpc.ts';
+import { createBot } from '../../server/create-bot.ts';
+import { botCreation, discoveriesRpc, feishuPermissionRpc, ownerNameRpc, pairRpc, recentSendersRpc, saveRpc, removeRpc } from '../../shared/rpc.ts';
 import { feishuPermissionUrl } from '../../shared/feishu-permissions.ts';
 
 const rows = new Map<string, PublicConnection>();
@@ -354,7 +355,25 @@ function renderSurface() {
 createRoot(root).render(
   <PluginRpcProvider
     invoke={invoke}
-    subscribe={() => {
+    subscribe={(method, input, observer) => {
+      if (method === botCreation.name) {
+        const controller = new AbortController();
+        const { signal } = controller;
+        const release = () => { controller.abort(); observer.closed(); };
+        void createBot(botCreation.input.parse(input), {
+          signal, push: async event => observer.event(event),
+        }, async options => {
+          root.dataset.preset = options.appPreset?.name;
+          options.onQRCodeReady({ url: 'https://accounts.feishu.cn/test', expireIn: 60 });
+          await new Promise<void>((resolve, reject) => {
+            root.addEventListener('authorize', () => resolve(), { signal });
+            root.addEventListener('expired_token', () => reject({ code: 'expired_token' }), { signal });
+            signal.addEventListener('abort', () => resolve());
+          });
+          return { client_id: 'cli_new', client_secret: 'synthetic' };
+        }).then(() => observer.closed(), error => observer.closed(error));
+        return Object.assign(release, { ready: Promise.resolve(), release: async () => release() });
+      }
       throw new Error('unused');
     }}
   >

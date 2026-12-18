@@ -1,18 +1,20 @@
 import { useId } from 'react';
 import type { PluginSurfaceProps } from '@getpaseo/plugin/client';
 import { SettingsCard, SettingsInput, SettingsRow, SettingsSection } from '@getpaseo/plugin/client/ui';
-import type { Channel } from '../shared/channel.ts';
+import type { Channel, Credentials } from '../shared/channel.ts';
 import { channelFields } from '../shared/channel-fields.ts';
 import { useSettingsTranslation } from './i18n.ts';
 
 export function CredentialFields({
   channel,
   configured,
+  values,
   onChange,
   surface,
 }: {
   channel: Channel;
   configured: boolean;
+  values: Credentials;
   onChange(key: string, value: string): void;
   surface: PluginSurfaceProps;
 }) {
@@ -24,6 +26,7 @@ export function CredentialFields({
     <SettingsInput
       key={channel + field.key}
       label={field.label}
+      initialValue={values[field.key]}
       secureTextEntry={field.secret}
       onChangeText={(value) => onChange(field.key, value)}
     />

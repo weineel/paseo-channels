@@ -1,4 +1,4 @@
-import { defineRpc } from '@getpaseo/plugin';
+import { defineRpc, defineSubscription } from '@getpaseo/plugin';
 import { z } from 'zod';
 import { catalog, connection, options, publicConnection } from './model.ts';
 const empty = z.object({});
@@ -61,4 +61,14 @@ export const recentSendersRpc = defineRpc({
   name: 'connections.recent-senders',
   input: byId.extend({ includeNames: z.boolean().optional() }),
   output: z.array(z.object({ senderId: z.string(), name: z.string().optional(), seenAt: z.number() })),
+});
+
+export const botCreation = defineSubscription({
+  name: 'bots.create',
+  input: z.object({ channel: z.enum(['telegram', 'feishu']), name: z.string() }),
+  event: z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('code'), image: z.string().startsWith('data:image/gif;base64,'), url: z.url() }),
+    z.object({ kind: z.literal('credentials'), appId: z.string().trim().min(1), appSecret: z.string().trim().min(1) }),
+    z.object({ kind: z.literal('error'), reason: z.enum(['expired', 'denied', 'failed']) }),
+  ]),
 });

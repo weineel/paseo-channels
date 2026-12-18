@@ -11,6 +11,7 @@
         "@getpaseo/client": "0.19.3",
         "@larksuiteoapi/node-sdk": "^1.77.0",
         "discord.js": "^14",
+        "qrcode-generator": "^2.0.4",
         "zod": "^4.4.3"
       },
       "devDependencies": {
@@ -4487,6 +4488,12 @@
       "engines": {
         "node": ">=12.0.0"
       }
+    },
+    "node_modules/qrcode-generator": {
+      "version": "2.0.4",
+      "resolved": "https://registry.npmjs.org/qrcode-generator/-/qrcode-generator-2.0.4.tgz",
+      "integrity": "sha512-mZSiP6RnbHl4xL2Ap5HfkjLnmxfKcPWpWe/c+5XxCuetEenqmNFf1FH/ftXPCtFG5/TDobjsjz6sSNL0Sr8Z9g==",
+      "license": "MIT"
     },
     "node_modules/qs": {
       "version": "6.17.1",

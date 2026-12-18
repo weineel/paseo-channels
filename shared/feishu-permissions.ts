@@ -1,4 +1,4 @@
-const messageScopes = [
+export const messageScopes = [
   'im:message.p2p_msg:readonly',
   'im:message.group_msg',
   'im:message:send_as_bot',

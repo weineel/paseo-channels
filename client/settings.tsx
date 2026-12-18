@@ -28,6 +28,7 @@ import {
 } from '../shared/rpc.ts';
 import { ConnectionActions } from './connection-actions.tsx';
 import { ConnectionLayout } from './connection-layout.tsx';
+import { CreateBot } from './create-bot.tsx';
 import { CredentialFields } from './credentials.tsx';
 import { FeedbackSettings } from './feedback.tsx';
 import { connectionChanged, normalizeConnection, readCredentials } from './form.ts';
@@ -279,6 +280,7 @@ function ConnectionEditor({
   const { t, locale } = useSettingsTranslation();
   const [draft, setDraft] = useState<Connection>(initial);
   const [confirmedPrivateDraft, setConfirmedPrivateDraft] = useState<Connection>();
+  const [fillVersion, setFillVersion] = useState(0);
   const [credentials, setCredentials] = useState<Credentials>({});
   const busyRef = useRef(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -474,7 +476,25 @@ function ConnectionEditor({
               })}
             />
           )}
+          {!current && (
+            <CreateBot
+              key={draft.channel}
+              channel={draft.channel}
+              busy={busy}
+              name={draft.name}
+              onFill={values => {
+                setCredentials(values);
+                setFillVersion(version => version + 1);
+                setPermissionFailed(false);
+              }}
+              hasInput={Object.values(credentials).some(Boolean)}
+              web={surface.layout.platform === 'web'}
+              colors={surface.theme.colors}
+            />
+          )}
           <CredentialFields
+            key={fillVersion}
+            values={credentials}
             channel={draft.channel}
             configured={Boolean(current?.hasCredentials)}
             onChange={(key, value) => {

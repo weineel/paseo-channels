@@ -1,6 +1,7 @@
 import type { PluginServerContext } from '@getpaseo/plugin/server';
 import {
   branchesRpc,
+  botCreation,
   catalogRpc,
   discoveriesRpc,
   feishuPermissionRpc,
@@ -12,6 +13,8 @@ import {
   removeRpc,
   saveRpc,
 } from './shared/rpc.ts';
+import { loadSdk } from './server/channels/sdk.ts';
+import { createBot } from './server/create-bot.ts';
 import { Store } from './server/store.ts';
 import { Bridge } from './server/bridge.ts';
 import { adapters } from './server/channels/index.ts';
@@ -26,6 +29,9 @@ export default function contribute(server: PluginServerContext) {
     wasCanceled: (agentId, turnId) => store.wasCanceled(agentId, turnId),
   });
   const bridge = new Bridge(store, host, adapters);
+  server.handle(botCreation, (input, context) => createBot(input, context, options =>
+    loadSdk<typeof import('@larksuiteoapi/node-sdk')>('@larksuiteoapi/node-sdk').registerApp(options),
+  ));
   server.handle(listRpc, () => bridge.list());
   server.handle(discoveriesRpc, ({ id, includeConfigured }) => bridge.discoveries(id, includeConfigured));
   server.handle(recentSendersRpc, ({ id, includeNames }) => bridge.recentSenders(id, includeNames));

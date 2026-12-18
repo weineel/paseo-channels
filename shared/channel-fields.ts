@@ -34,3 +34,10 @@ export const credentialIdentity: Record<Channel, { kind: 'stable' | 'rotating'; 
   discord: { kind: 'rotating', field: 'token' },
   telegram: { kind: 'rotating', field: 'token' },
 };
+
+export const botCreationUrls: Record<Channel, string> = {
+  feishu: 'https://open.feishu.cn/app',
+  dingtalk: 'https://open-dev.dingtalk.com/',
+  telegram: 'https://t.me/BotFather',
+  discord: 'https://discord.com/developers/applications',
+};
