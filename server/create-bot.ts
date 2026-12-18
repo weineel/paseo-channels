@@ -17,6 +17,7 @@ export async function createBot(
   { push, signal }: Pick<PluginSubscriptionContext<SubscriptionEvent<typeof botCreation>>, 'push' | 'signal'>,
   registerApp: typeof import('@larksuiteoapi/node-sdk').registerApp,
 ) {
+  if (signal.aborted) return;
   if (input.channel === 'telegram') return push(creationCode(botCreationUrls.telegram));
   let codeReady = false;
   const delivery = new AbortController();

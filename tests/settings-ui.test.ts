@@ -1360,6 +1360,11 @@ test('create bot retries expired Feishu codes and fills only the active draft wi
     await expect(page.getByLabel('App Secret')).toHaveValue('synthetic');
     await expect(root).not.toHaveAttribute('data-rpc-mutations');
     await expect(root).toHaveAttribute('data-preset', '研发');
+    await button('保存连接').click();
+    await expect(root).toHaveAttribute('data-rpc-mutations', 'save');
+    await expect(page.getByRole('group', { name: '凭据已配置' })).toBeVisible();
+    await expect(page.getByLabel('App Secret')).toHaveValue('');
+    await expect(button('创建新机器人')).toHaveCount(0);
     assert.deepEqual(await page.pageErrors(), []);
   } finally {
     await browser.close();
