@@ -18,6 +18,7 @@ export async function createBot(
   registerApp: typeof import('@larksuiteoapi/node-sdk').registerApp,
 ) {
   if (input.channel === 'telegram') return push(creationCode(botCreationUrls.telegram));
+  let codeReady = false;
   const delivery = new AbortController();
   try {
     const result = await registerApp({
@@ -36,6 +37,7 @@ export async function createBot(
         if (target.protocol !== 'https:' || !target.hostname.endsWith('.feishu.cn'))
           throw new Error('Invalid creation URL');
         void push(creationCode(url)).catch(() => delivery.abort());
+        codeReady = true;
       },
     });
     if (!signal.aborted)
@@ -43,9 +45,8 @@ export async function createBot(
   } catch (error) {
     if (signal.aborted) return;
     const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
-    await push({
-      kind: 'error',
-      reason: code === 'expired_token' ? 'expired' : code === 'access_denied' ? 'denied' : 'failed',
-    });
+    const fallback = codeReady ? 'credentialsUnavailable' : 'failed';
+    const reason = code === 'expired_token' ? 'expired' : code === 'access_denied' ? 'denied' : fallback;
+    await push({ kind: 'error', reason });
   }
 }

@@ -1342,8 +1342,14 @@ test('create bot retries expired Feishu codes and fills only the active draft wi
     await expect(page.getByLabel('App ID')).toHaveValue('old');
     await button('重试').click();
     await expect(dialog.getByRole('img')).toBeVisible();
+    await root.dispatchEvent('late-result');
+    await expect(dialog.getByRole('img')).toBeVisible();
+    await root.dispatchEvent('poll-failed');
+    await expect(dialog).toContainText('未能取得机器人凭据');
+    await button('重试').click();
+    await expect(dialog.getByRole('img')).toBeVisible();
     await page.keyboard.press('Escape');
-    await root.dispatchEvent('authorize');
+    await root.dispatchEvent('late-result');
     await expect(page.getByLabel('App ID')).toHaveValue('old');
     await button('创建新机器人').click();
     await button('继续创建').click();
@@ -1355,6 +1361,28 @@ test('create bot retries expired Feishu codes and fills only the active draft wi
     await expect(root).not.toHaveAttribute('data-rpc-mutations');
     await expect(root).toHaveAttribute('data-preset', '研发');
     assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('create bot ignores delayed credentials after switching from a new draft to a copy', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'copy-connections', 'zh-CN', { surface: 'workspace' });
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    await button('新建连接').click();
+    await button('创建新机器人').click();
+    await expect(page.getByRole('dialog').getByRole('img')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await button('复制 项目答疑').click();
+    await button('创建新机器人').click();
+    await expect(page.getByRole('dialog').getByRole('img')).toBeVisible();
+    await page.locator('#root').dispatchEvent('late-result');
+    await expect(page.getByRole('dialog')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByLabel('App ID')).toHaveValue('');
+    await expect(page.getByLabel('App Secret')).toHaveValue('');
   } finally {
     await browser.close();
   }

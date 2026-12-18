@@ -64,7 +64,16 @@ Telegram 可点击进度标题查看详情。Discord 的「查看进度」按钮
 
 ## 创建新机器人
 
-新建或复制连接时点击「创建新机器人」。飞书可扫码或点击授权链接，确认后自动填入凭据。请核对平台实际批准的权限和事件订阅。Telegram 扫码或点击链接后向 BotFather 发送 `/newbot`。钉钉和 Discord 打开开发者平台创建，和 Telegram 一样需手动粘贴凭据。回到设置页后点击保存。已保存的连接可先复制再创建新机器人。
+新建或复制连接时点击「创建新机器人」。已保存的连接可先复制再创建新机器人。创建后回到设置页核对凭据，点击保存。
+
+| 官方入口 | 创建方式 | 凭据 |
+| --- | --- | --- |
+| [飞书开放平台](https://open.feishu.cn/app) | 在插件内扫码或点击授权链接，确认后核对实际批准的权限和事件订阅。也可在开放平台手动创建。 | 授权后自动填入，手动创建时复制 App ID 和 App Secret |
+| [钉钉开放平台](https://open-dev.dingtalk.com/) | 尚未确认第三方可使用官方扫码注册，本版通过链接创建企业内部应用。 | 手动粘贴 Client ID 和 Client Secret |
+| [Telegram BotFather](https://t.me/BotFather) | 手机扫码或点击链接，发送 `/newbot` 并按提示创建。 | 手动粘贴 Bot Token |
+| [Discord Developer Portal](https://discord.com/developers/applications) | 通过链接创建应用，在 Bot 页面获取令牌。 | 手动粘贴 Bot Token |
+
+飞书和 Telegram 提供手机扫码入口，钉钉和 Discord 仅提供链接。各平台的手机创建流程尚未真机验收。
 
 ## 配置其他渠道
 

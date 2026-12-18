@@ -359,7 +359,14 @@ createRoot(root).render(
       if (method === botCreation.name) {
         const controller = new AbortController();
         const { signal } = controller;
-        const release = () => { controller.abort(); observer.closed(); };
+        const release = () => {
+          controller.abort();
+          // Simulate an event already in transit when the client released this subscription.
+          root.addEventListener('late-result', () => {
+            observer.event({ kind: 'credentials', appId: 'cli_stale', appSecret: 'stale' });
+            observer.closed();
+          }, { once: true });
+        };
         void createBot(botCreation.input.parse(input), {
           signal, push: async event => observer.event(event),
         }, async options => {
@@ -368,10 +375,11 @@ createRoot(root).render(
           await new Promise<void>((resolve, reject) => {
             root.addEventListener('authorize', () => resolve(), { signal });
             root.addEventListener('expired_token', () => reject({ code: 'expired_token' }), { signal });
+            root.addEventListener('poll-failed', () => reject(new Error('synthetic')), { signal });
             signal.addEventListener('abort', () => resolve());
           });
           return { client_id: 'cli_new', client_secret: 'synthetic' };
-        }).then(() => observer.closed(), error => observer.closed(error));
+        }).catch(error => observer.closed(error));
         return Object.assign(release, { ready: Promise.resolve(), release: async () => release() });
       }
       throw new Error('unused');

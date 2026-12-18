@@ -69,6 +69,6 @@ export const botCreation = defineSubscription({
   event: z.discriminatedUnion('kind', [
     z.object({ kind: z.literal('code'), image: z.string().startsWith('data:image/gif;base64,'), url: z.url() }),
     z.object({ kind: z.literal('credentials'), appId: z.string().trim().min(1), appSecret: z.string().trim().min(1) }),
-    z.object({ kind: z.literal('error'), reason: z.enum(['expired', 'denied', 'failed']) }),
+    z.object({ kind: z.literal('error'), reason: z.enum(['expired', 'denied', 'failed', 'credentialsUnavailable']) }),
   ]),
 });

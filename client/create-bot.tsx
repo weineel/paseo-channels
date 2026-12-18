@@ -80,6 +80,13 @@ function CreationLink({ label, url, manual }: { label: string; url: string; manu
   );
 }
 
+const creationErrors = {
+  expired: 'creationExpired',
+  denied: 'creationDenied',
+  failed: 'creationFailed',
+  credentialsUnavailable: 'credentialsUnavailable',
+} as const;
+
 type Draft = { name: string; onFill(credentials: Credentials): void };
 
 function CreationCode({
@@ -113,12 +120,10 @@ function CreationCode({
     subscription.status === 'error' ||
     (subscription.status === 'closed' && channel === 'feishu')
   ) {
-    const reason = event?.kind === 'error' ? event.reason : 'failed';
+    const reason = event?.kind === 'error' ? event.reason : event?.kind === 'code' ? 'credentialsUnavailable' : 'failed';
     return (
       <SettingsAction
-        label={t(
-          reason === 'expired' ? 'creationExpired' : reason === 'denied' ? 'creationDenied' : 'creationFailed',
-        )}
+        label={t(creationErrors[reason])}
         actionLabel={t('retry')}
         onPress={retry}
       />
