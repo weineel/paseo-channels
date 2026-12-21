@@ -1,5 +1,9 @@
 Connect Feishu, DingTalk, Discord, or Telegram bots to Paseo for instant messaging (IM). Each bot connection has its own owner, group access rules, and message routes. Continue an existing Paseo chat, start a separate agent for each conversation in a workspace, or let a project create a workspace and agent on the first allowed message. Git projects can use a separate worktree. Feishu group topics can keep separate agent histories and receive replies in the original topic.
 
+### Create new bots
+
+New and copied connection drafts can create bots from the connection form. Feishu supports QR authorization and fills the App ID and App Secret after confirmation. Telegram links to BotFather. DingTalk and Discord provide their official creation links and require manual credential entry.
+
 ### Progress and replies
 
 Each connection can post progress as the agent works. Choose between stages alone and stages with tool names, and place the final answer in the progress message or send it separately. Feishu cards stream reply text alongside tool calls and collapse the completed execution details above the final answer. DingTalk supports an optional interactive card template and falls back to text.
