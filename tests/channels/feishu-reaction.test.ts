@@ -361,6 +361,21 @@ test('飞书在同一张卡片流式更新并折叠已完成的执行过程', as
   assert.deepEqual(finalAnswer, text);
   assert.deepEqual(afterAnswer, []);
 
+  const answerOnly = { ...view, title: '已完成', answer: '**找到结果**' };
+  assert.deepEqual(await editCard(answerOnly), [text]);
+  assert.deepEqual(await editCard({
+    ...answerOnly, timeline: [{ type: 'text', text: ' \n ' }],
+  }), [text]);
+  assert.deepEqual(await editCard({ ...answerOnly, answer: undefined }), [
+    { tag: 'div', text: { tag: 'plain_text', content: '已完成' } },
+  ]);
+  for (const title of ['失败', '已取消', '等待批准']) {
+    assert.deepEqual(await editCard({ ...answerOnly, title }), [
+      { tag: 'div', text: { tag: 'plain_text', content: title } },
+      text,
+    ]);
+  }
+
   const compactTimeline = await editCard({
     title: '已完成',
     details: '执行中 → 已完成',

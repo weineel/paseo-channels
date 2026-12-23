@@ -168,6 +168,8 @@ function renderProgressCard(view: ProgressView, sourceLayout: 'buttons' | 'links
     return details.length ? panel(label, details, elementId) : paragraph(label);
   };
 
+  const answer = markdown(view.answer);
+  const statusLine = view.title === '已完成' && answer.length ? [] : [paragraph(view.title)];
   const elements: object[] = [];
   if (view.timeline?.length) {
     const rows: object[] = [];
@@ -179,9 +181,9 @@ function renderProgressCard(view: ProgressView, sourceLayout: 'buttons' | 'links
     if (view.answer !== undefined && rows.length) {
       elements.push(panel(view.title, rows, 'progress'));
     } else {
-      elements.push(paragraph(view.title), ...rows);
+      elements.push(...statusLine, ...rows);
     }
-    elements.push(...markdown(view.answer));
+    elements.push(...answer);
   } else {
     const calls = view.toolCalls?.calls ?? [];
     const rows = calls.map((call) => tool(call));
@@ -191,9 +193,9 @@ function renderProgressCard(view: ProgressView, sourceLayout: 'buttons' | 'links
     }
     const activity = view.title === '执行中' && view.toolCalls?.activeTitle;
     const status = calls.length
-      ? panel(view.title, [panel(`调用了 ${calls.length + omitted} 次工具`, rows, 'tools')], 'progress')
-      : paragraph(view.title);
-    elements.push(status, ...markdown(view.answer));
+      ? [panel(view.title, [panel(`调用了 ${calls.length + omitted} 次工具`, rows, 'tools')], 'progress')]
+      : statusLine;
+    elements.push(...status, ...answer);
     if (activity) elements.push(paragraph(activity));
   }
   return {
