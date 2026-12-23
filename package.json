@@ -1,6 +1,6 @@
 {
   "name": "paseo-channels",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "description": "Bridge IM messages from Feishu (飞书, Lark SDK), DingTalk (钉钉, DingDing), Discord, and Telegram to Paseo agents.",
