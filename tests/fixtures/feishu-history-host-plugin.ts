@@ -10,7 +10,7 @@ import type { ChannelAdapter, HistoryQuery, Incoming } from '../../shared/channe
 
 const configureRpc = defineRpc({
   name: 'fixture.configure',
-  input: z.object({ projectId: z.string(), groupMarker: z.string(), topicMarker: z.string() }),
+  input: z.object({ projectId: z.string(), groupMarker: z.string(), topicMarker: z.string(), separateThreads: z.boolean() }),
   output: z.object({}),
 });
 const sendRpc = defineRpc({
@@ -24,6 +24,8 @@ const observeRpc = defineRpc({
   output: z.object({
     reads: z.array(z.object({ id: z.string(), chatId: z.string(), threadId: z.string().optional(), preview: z.boolean() })),
     answers: z.record(z.string(), z.string()),
+    replies: z.array(z.object({ id: z.string(), threadId: z.string().optional() })),
+    pending: z.number(),
     toolCalls: z.array(z.object({ turnKnown: z.boolean(), result: z.string().optional() })),
   }),
 });
@@ -33,6 +35,7 @@ export default function contribute(server: PluginServerContext) {
   const store = new Store(join(home, 'fixture-feishu-data'));
   const host = new PaseoHost({ home });
   const answers: Record<string, string> = {};
+  const replies: Array<{ id: string; threadId?: string }> = [];
   const reads: Array<{ id: string; chatId: string; threadId?: string; preview: boolean }> = [];
   const toolCalls: Array<{ turnKnown: boolean; result?: string }> = [];
   let configured: z.output<typeof configureRpc.input> | undefined;
@@ -45,16 +48,20 @@ export default function contribute(server: PluginServerContext) {
         async stop() {},
         async readHistory(message: Incoming, query?: HistoryQuery) {
           reads.push({ id: message.id, chatId: message.chatId, threadId: message.threadId, preview: query?.preview === true });
+          if (!configured) return { status: 'ok', messages: [] };
           return {
             status: 'ok',
             messages: [{
               id: message.threadId ? 'om_topic_root' : 'om_group_previous',
-              text: `标记 ${message.threadId ? configured!.topicMarker : configured!.groupMarker}`,
+              text: `标记 ${message.threadId ? configured.topicMarker : configured.groupMarker}`,
             }],
           };
         },
         async reply(message, text, delivery) {
-          if (delivery?.stage === 'answer') answers[message.id] = text;
+          if (delivery?.stage === 'answer') {
+            replies.push({ id: message.id, threadId: message.threadId });
+            answers[message.id] = text;
+          }
         },
       };
     },
@@ -80,23 +87,22 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(configureRpc, async (config) => {
     configured = config;
-    store.save({
+    await bridge.save({
       id: 'synthetic-bot',
       channel: 'feishu',
       name: 'Synthetic Feishu history',
       enabled: true,
-      groups: [{ chatId: 'oc_fixture', members: [], separateThreads: false }],
+      groups: [{ chatId: 'oc_fixture', members: [], separateThreads: config.separateThreads }],
       dmOverrides: [],
       route: { kind: 'project', projectId: config.projectId, launch: { kind: 'profile', profileId: 'test-profile' } },
       progressEnabled: false,
       receiptFeedback: 'off',
       completionReaction: false,
-    }, { appId: 'cli_synthetic', appSecret: 'synthetic' });
+    }, { appId: 'cli_synthetic', appSecret: 'synthetic' }, null);
     store.accept('synthetic-bot', {
       id: 'om_pair', kind: 'dm', chatId: 'oc_private', senderId: 'ou_owner', mentioned: false,
       text: store.pair('synthetic-bot').code,
     });
-    await bridge.start();
     return {};
   });
   server.handle(sendRpc, async ({ id, text, threadId }) => {
@@ -104,7 +110,8 @@ export default function contribute(server: PluginServerContext) {
     await receive({ id, text, threadId, kind: 'group', chatId: 'oc_fixture', senderId: 'ou_owner', mentioned: true });
     return {};
   });
-  server.handle(observeRpc, () => ({ reads, answers, toolCalls }));
+  server.handle(observeRpc, () => ({ reads, answers, replies, toolCalls, pending: store.pending().length }));
+  void bridge.start();
 
   return async () => {
     removeOpenHook();

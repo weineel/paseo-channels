@@ -1,4 +1,4 @@
-import { ActionError, ArchivedProjectWorkspaceError, CanceledTurnError, RouteReviewError } from './errors.ts';
+import { ActionError, ArchivedProjectWorkspaceError, CanceledTurnError, PaseoUnavailableError, RouteReviewError } from './errors.ts';
 import { execFile, type ExecException } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
@@ -15,7 +15,7 @@ import {
   type PaseoWorkspace,
   type PaseoAgent,
 } from '@getpaseo/client';
-import { createHostClient } from '@getpaseo/client/node';
+import { createHostClient, parseHostTarget } from '@getpaseo/client/node';
 import type { ProgressTimelineItem, ProgressToolCalls } from '../shared/channel.ts';
 import type { Catalog, Launch, Options, Route } from '../shared/model.ts';
 import { collectToolCalls, describeProgressTimeline, describeToolProgress } from './tool-progress.ts';
@@ -329,42 +329,66 @@ export class PaseoHost {
   async #withApi<T>(action: (api: PaseoApi, inspect?: InspectWorkspaceRecovery) => Promise<T>): Promise<T> {
     this.#stop.signal.throwIfAborted();
     if (this.#api) return action(this.#api, this.#inspectWorkspaceRecovery);
+    const client = await this.#connect().catch((error: unknown) => {
+      this.#stop.signal.throwIfAborted();
+      throw new PaseoUnavailableError(error);
+    });
+    const api = createPaseoApi(client);
+    try {
+      this.#stop.signal.throwIfAborted();
+      return await action(api, (id) => client.inspectWorkspaceRecovery(id));
+    } finally {
+      this.#clients.delete(client);
+      await api.dispose().finally(() => client.close());
+    }
+  }
+
+  async #connect() {
     const lockFile = join(this.#home, 'paseo.pid');
     const readLock = async () =>
-      JSON.parse(await readFile(lockFile, 'utf8')) as { pid: number; listen: string; serverId: string };
+      JSON.parse(await readFile(lockFile, 'utf8')) as {
+        pid: number; listen: string; serverId: string; ownerEndpoint?: string;
+      };
     const lock = await readLock();
     this.#stop.signal.throwIfAborted();
-    if (!Number.isSafeInteger(lock.pid) || !lock.listen || !lock.serverId)
+    const endpoint = lock.ownerEndpoint ?? lock.listen;
+    if (!Number.isSafeInteger(lock.pid) || typeof endpoint !== 'string' || !endpoint || !lock.serverId)
       throw new Error('Paseo daemon 尚未就绪。');
-    const client = createHostClient(lock.listen, {
+    if (lock.ownerEndpoint) {
+      const target = parseHostTarget(endpoint);
+      if (target.kind !== 'socket' || !target.socketPath) throw new Error('Paseo 本地端点无效。');
+    }
+    const client = createHostClient(endpoint, {
       clientId: 'paseo-channel',
       clientType: 'cli',
       appVersion: '0.19.3',
       logger: quiet,
       connectTimeoutMs: 8000,
       reconnect: { enabled: false },
-      localCredential: async () => {
-        const current = await readLock();
-        this.#stop.signal.throwIfAborted();
-        if (
-          current.pid !== lock.pid ||
-          current.serverId !== lock.serverId ||
-          current.listen !== lock.listen
-        ) {
-          throw new Error('Paseo daemon 已重启，请重连。');
-        }
-        return (await readFile(join(this.#home, 'local-credential'), 'utf8')).trim();
-      },
+      ...(!lock.ownerEndpoint && {
+        localCredential: async () => {
+          const current = await readLock();
+          this.#stop.signal.throwIfAborted();
+          if (
+            current.pid !== lock.pid ||
+            current.serverId !== lock.serverId ||
+            current.listen !== lock.listen ||
+            current.ownerEndpoint !== lock.ownerEndpoint
+          ) {
+            throw new Error('Paseo daemon 已重启，请重连。');
+          }
+          return (await readFile(join(this.#home, 'local-credential'), 'utf8')).trim();
+        },
+      }),
     });
     this.#clients.add(client);
-    const api = createPaseoApi(client);
     try {
       await client.connect();
-      this.#stop.signal.throwIfAborted();
-      return await action(api, (id) => client.inspectWorkspaceRecovery(id));
-    } finally {
+      return client;
+    } catch (error) {
       this.#clients.delete(client);
-      await api.dispose().finally(() => client.close());
+      await client.close();
+      throw error;
     }
   }
 

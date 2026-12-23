@@ -45,7 +45,7 @@ const surface: PluginSurfaceProps = {
     },
   },
 };
-if (fixture === 'connection-error') {
+if (fixture === 'connection-error' || fixture === 'dispatch-blocked') {
   rows.set('failed', {
     id: 'failed',
     channel: 'feishu',
@@ -56,8 +56,9 @@ if (fixture === 'connection-error') {
     revision: 'failed',
     owner: null,
     hasCredentials: true,
-    status: 'error',
-    connectionError: { stage: 'sdk', codes: ['MODULE_NOT_FOUND'] },
+    ...(fixture === 'connection-error'
+      ? { status: 'error', connectionError: { stage: 'sdk', codes: ['MODULE_NOT_FOUND'] } }
+      : { status: 'online', dispatchBlocked: true }),
   });
 }
 if (fixture === 'legacy-feishu' || fixture === 'route-review' || fixture === 'two-connections') {
@@ -216,6 +217,9 @@ async function invoke(method: string, input: unknown) {
     }
     case 'connections.list':
       if (root.dataset.listUnavailable === 'true') throw new Error('Connection list temporarily unavailable');
+      if (fixture === 'dispatch-blocked' && root.dataset.dispatchRecovered === 'true') {
+        return [...rows.values()].map((row) => ({ ...row, dispatchBlocked: undefined }));
+      }
       if (fixture === 'connection-tabs' && root.dataset.avatarOverride !== undefined) {
         return [...rows.values()].map((row) => row.id === 'discord'
           ? {

@@ -25,7 +25,8 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-transform-types --test 'tests/**/*.test.ts'"
+    "test": "node --experimental-transform-types --test 'tests/**/*.test.ts'",
+    "release:verify-hosts": "node scripts/verify-release-hosts.mjs"
   },
   "dependencies": {
     "@getpaseo/client": "0.19.3",

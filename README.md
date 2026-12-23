@@ -88,3 +88,5 @@ Telegram 可点击进度标题查看详情。Discord 的「查看进度」按钮
 ## 开发
 
 [新增渠道开发指引](docs/adding-a-channel.md)
+
+发布 Git 标签或提交插件市场更新前，运行 `npm run release:verify-hosts`。检查会在隔离目录中分别启动插件声明的最低 Paseo 版本和 npm 当前稳定版，验证话题新建 Agent、原话题回复，以及宿主重启后继续处理队列并去重。运行环境需要可用的 Codex 登录。两轮都通过后再发布。

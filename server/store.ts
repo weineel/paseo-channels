@@ -31,6 +31,7 @@ export interface Job {
   notified: boolean;
   turnId?: string;
   replyFailures?: number;
+  hostConnectionFailures?: number;
   permission: boolean;
   permissionRetryAt?: number;
   answer?: string;
@@ -59,7 +60,9 @@ type BotRow = {
   avatarUrl?: string | null;
   lastUnconfirmed?: number;
   needsRouteReview?: number;
+  dispatchBlocked?: number;
 };
+export const hostFailureThreshold = 2;
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 const identity = (route: Route) =>
   route.kind === 'agent'
@@ -184,10 +187,11 @@ export class Store {
           `SELECT spec,owner,revision,credentials IS NOT NULL AS hasCredentials,
             ${includeAvatars ? '(SELECT source FROM avatars WHERE bot=bots.id) AS avatarUrl,' : ''}
             (SELECT last_at FROM reply_issues WHERE bot=bots.id) AS lastUnconfirmed,
-            EXISTS (SELECT 1 FROM bindings JOIN route_issues ON binding_key=key WHERE bot=bots.id) AS needsRouteReview
+            EXISTS (SELECT 1 FROM bindings JOIN route_issues ON binding_key=key WHERE bot=bots.id) AS needsRouteReview,
+            EXISTS (SELECT 1 FROM jobs WHERE bot=bots.id AND json_extract(data,'$.hostConnectionFailures')>=?) AS dispatchBlocked
           FROM bots ORDER BY rowid`,
         )
-        .all() as unknown as BotRow[]
+        .all(hostFailureThreshold) as unknown as BotRow[]
     ).map((row) => {
       const spec = connection.parse(JSON.parse(row.spec));
       return {
@@ -196,6 +200,7 @@ export class Store {
         ...(row.avatarUrl && { avatarUrl: row.avatarUrl }),
         lastUnconfirmed: row.lastUnconfirmed ?? undefined,
         needsRouteReview: row.needsRouteReview ? true : undefined,
+        dispatchBlocked: spec.enabled && row.dispatchBlocked ? true : undefined,
         owner: row.owner,
         hasCredentials: !!row.hasCredentials,
         status: spec.enabled ? 'connecting' : 'disabled',

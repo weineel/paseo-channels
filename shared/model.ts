@@ -102,6 +102,7 @@ export const publicConnection = connection.extend({
   avatarUrl: connectionAvatar.optional(),
   lastUnconfirmed: z.number().optional(),
   needsRouteReview: z.boolean().optional(),
+  dispatchBlocked: z.boolean().optional(),
   status: z.enum(['disabled', 'connecting', 'online', 'error']),
   connectionError: connectionError.optional(),
 });

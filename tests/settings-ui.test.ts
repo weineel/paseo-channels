@@ -7,7 +7,7 @@ import { PLUGIN_NAME } from '../shared/identity.ts';
 
 async function openSettings(
   browser: Browser,
-  fixture: 'empty' | 'legacy-feishu' | 'route-review' | 'connection-error' | 'pair-once-fails' | 'large-catalog' | 'group-names' | 'feishu-private-access' | 'feishu-slow-senders' | 'two-connections' | 'copy-connections' | 'connection-tabs' = 'empty',
+  fixture: 'empty' | 'legacy-feishu' | 'route-review' | 'connection-error' | 'dispatch-blocked' | 'pair-once-fails' | 'large-catalog' | 'group-names' | 'feishu-private-access' | 'feishu-slow-senders' | 'two-connections' | 'copy-connections' | 'connection-tabs' = 'empty',
   locale = 'zh-CN',
   { hostDetails = false, surface = 'settings', viewport = { width: 390, height: 844 }, useClock = false } = {},
 ) {
@@ -696,6 +696,19 @@ test('settings show the failed connection stage and error code in the host langu
     await page.locator('#root').evaluate((root) => root.setAttribute('data-locale', 'zh-CN'));
     await expect(page.getByRole('alert')).toHaveText(/无法加载飞书 SDK.*MODULE_NOT_FOUND/);
     assert.deepEqual(await page.pageErrors(), []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('settings show a blocked dispatch on a connected bot and clear it after recovery', async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await openSettings(browser, 'dispatch-blocked', 'zh-CN', { useClock: true });
+    await expect(page.getByRole('alert')).toHaveText(/飞书已连接，Paseo 暂不可用/);
+    await page.locator('#root').evaluate((root) => root.setAttribute('data-dispatch-recovered', 'true'));
+    await page.clock.runFor(5_000);
+    await expect(page.getByRole('alert')).toHaveCount(0);
   } finally {
     await browser.close();
   }

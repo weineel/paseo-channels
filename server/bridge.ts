@@ -1,6 +1,6 @@
 import { setTimeout, setInterval, clearInterval, clearTimeout } from 'node:timers';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { ActionError, ArchivedProjectWorkspaceError, CanceledTurnError, ReactionRejectedError, RouteReviewError } from './errors.ts';
+import { ActionError, ArchivedProjectWorkspaceError, CanceledTurnError, PaseoUnavailableError, ReactionRejectedError, RouteReviewError } from './errors.ts';
 import { RunProgress } from './progress.ts';
 import { feishuHistoryContext, formatHistory, type HistoryToolResult } from './history-context.ts';
 import { credentialIdentity } from '../shared/channel-fields.ts';
@@ -15,7 +15,7 @@ import {
   type PublicConnection,
   type Route,
 } from '../shared/model.ts';
-import { Store, type BoundAgent, type Job } from './store.ts';
+import { Store, hostFailureThreshold, type BoundAgent, type Job } from './store.ts';
 import type { RunOptions } from './paseo.ts';
 
 interface Host {
@@ -393,9 +393,7 @@ export class Bridge {
         ? this.resolve(job, binding, live.transport)
         : this.run(job, agent, live.transport);
       const work = task
-        .catch(() => {
-          this.waiting.set(job.seq, Date.now() + 15000);
-        })
+        .catch((error: unknown) => this.retry(job, error, 15000))
         .finally(() => {
           this.active.delete(agent);
           this.wake();
@@ -405,6 +403,17 @@ export class Bridge {
   }
   private assertCurrent(job: Job) {
     if (this.stopped || !this.store.current(job)) throw new ActionError('消息去向已改变。');
+  }
+  private retry(job: Job, error: unknown, wait: number) {
+    this.waiting.set(job.seq, Date.now() + wait);
+    if (this.stopped) return;
+    const failures = error instanceof PaseoUnavailableError
+      ? Math.min((job.hostConnectionFailures ?? 0) + 1, hostFailureThreshold)
+      : undefined;
+    if (failures !== job.hostConnectionFailures) {
+      job.hostConnectionFailures = failures;
+      this.store.update(job);
+    }
   }
   private rebuildArchivedWorkspace(job: Job, expectedKey?: string) {
     if (this.stopped || !this.store.current(job)) return;
@@ -443,18 +452,21 @@ export class Bridge {
         this.store.finish(job);
         return;
       }
+      job.hostConnectionFailures = undefined;
       this.store.bind(job, binding.key, target, { readFeishuHistory: Boolean(transport.readHistory) });
     } catch (error) {
       if (this.stopped) return;
       if (error instanceof ArchivedProjectWorkspaceError) {
+        job.hostConnectionFailures = undefined;
         this.rebuildArchivedWorkspace(job, binding.key);
       } else if (error instanceof ActionError) {
+        job.hostConnectionFailures = undefined;
         job.failed = true;
         job.answer = error.publicMessage;
         if (error instanceof RouteReviewError) this.store.saveRouteFailure(job, binding.key);
         else this.store.update(job);
       } else {
-        this.waiting.set(job.seq, Date.now() + 5000);
+        this.retry(job, error, 5000);
       }
     }
   }
@@ -589,12 +601,15 @@ export class Bridge {
           turnId: job.turnId,
           projectWorkspaceId: job.route.kind === 'project' ? job.target?.workspaceId : undefined,
           beforeSubmit: () => {
-            if (job.started) return;
-            if (job.history?.hasMessages && !this.store.claimFeishuHistory(job, agent)) {
-              throw new RouteReviewError('当前聊天的飞书历史来源已改变，请选择独立聊天。');
+            if (job.started && !job.hostConnectionFailures) return;
+            if (!job.started) {
+              if (job.history?.hasMessages && !this.store.claimFeishuHistory(job, agent)) {
+                throw new RouteReviewError('当前聊天的飞书历史来源已改变，请选择独立聊天。');
+              }
+              job.started = true;
+              job.startedAt = Date.now();
             }
-            job.started = true;
-            job.startedAt = Date.now();
+            job.hostConnectionFailures = undefined;
             this.store.update(job);
           },
           onTurnKnown: (turnId) => {
@@ -622,6 +637,10 @@ export class Bridge {
         result = { text: error.publicMessage, turnId: error.turnId };
       }
       if (this.stopped || !this.store.current(job)) return;
+      if (job.hostConnectionFailures) {
+        job.hostConnectionFailures = undefined;
+        this.store.update(job);
+      }
       job.turnId = result.turnId ?? job.turnId;
       if (result.permission) {
         await progress.observe('等待批准');

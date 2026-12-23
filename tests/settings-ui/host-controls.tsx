@@ -112,10 +112,11 @@ export function SettingsSection({ title, children }: ComponentProps<typeof ui.Se
 export function SettingsCard({ children }: ComponentProps<typeof ui.SettingsCard>) {
   return <div>{children}</div>;
 }
-export function SettingsRow({ label, hint, children }: ComponentProps<typeof ui.SettingsRow>) {
+export function SettingsRow({ label, hint, error, children }: ComponentProps<typeof ui.SettingsRow>) {
   return (
     <div>
       {label} {hint} {children}
+      {error && <div role="alert">{error}</div>}
     </div>
   );
 }

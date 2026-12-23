@@ -468,6 +468,9 @@ function ConnectionEditor({
             value={draft.enabled}
             onValueChange={(enabled) => setDraft({ ...draft, enabled })}
           />
+          {current?.status === 'online' && current.dispatchBlocked && (
+            <SettingsRow label={t('dispatchBlocked')} error={t('dispatchBlockedHint', { channel: t(current.channel) })} />
+          )}
           {!!current?.lastUnconfirmed && (
             <SettingsRow
               label={t('replyUnconfirmed')}
@@ -708,7 +711,12 @@ function SettingsContent({ surface, tab }: { surface: PluginSurfaceProps; tab?: 
         value: bot.id,
         label: bot.name,
         avatarUrl: bot.avatarUrl,
-        status: [t(bot.channel), t(statusMessages[bot.status]), bot.needsRouteReview && t('reviewDestination')]
+        status: [
+          t(bot.channel),
+          t(statusMessages[bot.status]),
+          bot.status === 'online' && bot.dispatchBlocked && t('dispatchBlocked'),
+          bot.needsRouteReview && t('reviewDestination'),
+        ]
           .filter(Boolean).join(' · '),
         online: bot.status === 'online',
       }))}
