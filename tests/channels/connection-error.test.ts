@@ -105,7 +105,7 @@ test('飞书初始化、身份验证和长连接故障通过设置 RPC 返回安
   assert.equal(read().connectionError, undefined);
 });
 
-test('宿主连续连接失败时保留原话题，设置显示派发阻塞并在恢复后清除', async (t) => {
+for (const phase of ['resolve', 'upload']) test('宿主连续连接失败时保留原话题，设置显示派发阻塞并在恢复后清除 ' + phase, async (t) => {
   const { Bridge } = await import('../../server/bridge.ts');
   const { Store } = await import('../../server/store.ts');
   const dir = mkdtempSync(join(tmpdir(), 'channel-dispatch-error-'));
@@ -120,6 +120,9 @@ test('宿主连续连接失败时保留原话题，设置显示派发阻塞并�
       return {
         async start() { status('online'); },
         async stop() {},
+        async downloadAttachment() {
+          return { fileName: 'example.txt', bytes: Buffer.from('123'), mimeType: 'text/plain' };
+        },
         async reply(message, _text, delivery) {
           if (delivery?.stage === 'answer') replies.push(message.threadId);
         },
@@ -129,10 +132,18 @@ test('宿主连续连接失败时保留原话题，设置显示派发阻塞并�
   const bridge = new Bridge(store, {
     async resolve(_route, _title, key) {
       bindingKeys.push(key);
-      if (!available) throw new PaseoUnavailableError(new Error('private socket detail'));
+      if (!available && phase === 'resolve') throw new PaseoUnavailableError(new Error('private socket detail'));
       return { agentId: key, workspaceId: 'test' };
     },
-    async run() { return { text: 'done' }; },
+    async uploadAttachment(content) {
+      if (!available) throw new PaseoUnavailableError(new Error('private socket detail'));
+      return { type: 'uploaded_file', id: '1', path: '/fixture/example.txt', size: 3,
+        fileName: content.fileName, mimeType: content.mimeType };
+    },
+    async run(_agent, _key, _text, _recovering, options) {
+      if (phase === 'upload') assert.equal(options?.files?.length, 1);
+      return { text: 'done' };
+    },
   }, { feishu: adapter, dingtalk: adapter, discord: adapter, telegram: adapter });
   t.after(async () => {
     try {
@@ -152,14 +163,15 @@ test('宿主连续连接失败时保留原话题，设置显示派发阻塞并�
   const owner = { kind: 'dm', id: 'pair', senderId: 'owner', chatId: 'dm', mentioned: false } as const;
   assert.equal(store.accept(config.id, { ...owner, text: store.pair(config.id).code }), 'paired');
   const message = { ...owner, kind: 'group', id: 'trigger', chatId: 'chat', mentioned: true, threadId: 'topic', text: 'Test' } as const;
-  assert.equal(store.accept(config.id, message), 'queued');
+  assert.equal(store.accept(config.id, phase === 'upload'
+    ? { ...message, attachments: [{ type: 'file', key: 'file_1' }] } : message), 'queued');
   const read = () => listRpc.output.parse(bridge.list())[0];
   await bridge.start();
   await setImmediate();
   assert.equal(read().dispatchBlocked, undefined);
 
   async function wakeRetry() {
-    now += 5_000;
+    now += 15_000;
     await bridge.save(config, undefined, read().revision);
     await setImmediate();
   }
@@ -174,7 +186,7 @@ test('宿主连续连接失败时保留原话题，设置显示派发阻塞并�
   await wakeRetry();
   assert.equal(read().dispatchBlocked, undefined);
   assert.equal(store.pending().length, 0);
-  assert.equal(bindingKeys.length, 3);
+  assert.equal(bindingKeys.length, phase === 'resolve' ? 3 : 1);
   assert.equal(new Set(bindingKeys).size, 1);
   assert.deepEqual(replies, ['topic']);
   assert.equal(store.accept(config.id, message), undefined);

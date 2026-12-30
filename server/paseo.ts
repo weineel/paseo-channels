@@ -331,10 +331,7 @@ export class PaseoHost {
   async #withApi<T>(action: (api: PaseoApi, inspect?: InspectWorkspaceRecovery) => Promise<T>): Promise<T> {
     this.#stop.signal.throwIfAborted();
     if (this.#api) return action(this.#api, this.#inspectWorkspaceRecovery);
-    const client = await this.#connect().catch((error: unknown) => {
-      this.#stop.signal.throwIfAborted();
-      throw new PaseoUnavailableError(error);
-    });
+    const client = await this.#connect();
     const api = createPaseoApi(client);
     try {
       this.#stop.signal.throwIfAborted();
@@ -346,6 +343,16 @@ export class PaseoHost {
   }
 
   async #connect() {
+    this.#stop.signal.throwIfAborted();
+    try {
+      return await this.#openClient();
+    } catch (error) {
+      this.#stop.signal.throwIfAborted();
+      throw new PaseoUnavailableError(error);
+    }
+  }
+
+  async #openClient() {
     const lockFile = join(this.#home, 'paseo.pid');
     const readLock = async () =>
       JSON.parse(await readFile(lockFile, 'utf8')) as {

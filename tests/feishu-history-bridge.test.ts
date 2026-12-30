@@ -15,6 +15,7 @@ async function setup(
   run: (bridge: Bridge, key: string, text: string, options?: RunOptions) => Promise<void>,
   enabled = true,
   sizes: Record<string, number> = {},
+  onDownload?: (store: Store) => void,
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'paseo-channel-history-'));
   const store = new Store(dir);
@@ -24,7 +25,9 @@ async function setup(
   const downloads: string[] = [];
   const uploads: string[] = [];
   const runs: string[] = [];
+  const resolved: string[] = [];
   let accept!: (message: Incoming) => Promise<void>;
+  const rootFiles: FeishuAttachment[] = [{ type: 'file', key: 'om_root_key', name: '预算.xlsx' }];
   const adapter = {
     create(_credentials: unknown, receive: typeof accept, status: (value: 'online') => void) {
       accept = receive;
@@ -33,9 +36,11 @@ async function setup(
         async stop() {},
         async reply(_message: Incoming, text: string) { replies.push(text); },
         async readAttachments(_message: Incoming, id: string): Promise<FeishuAttachment[]> {
+          if (id === 'om_root') return rootFiles;
           return [{ type: 'file', key: id + '_key', name: '预算.xlsx' }];
         },
         async downloadAttachment(id: string, file: FeishuAttachment) {
+          onDownload?.(store);
           downloads.push(id + '/' + file.key);
           if (file.key === 'failed') throw new Error('private-resource-key');
           return { bytes: Buffer.alloc(sizes[file.key] ?? 4), fileName: file.name ?? 'image.png',
@@ -45,9 +50,7 @@ async function setup(
           reads.push({ chatId: message.chatId, threadId: message.threadId, query });
           return {
             status: 'ok' as const,
-            ...(message.rootId && { root: { id: message.rootId, attachments: [
-              { type: 'file' as const, key: message.rootId + '_key', name: '预算.xlsx' },
-            ] } }),
+            ...(message.rootId && { root: { id: message.rootId, attachments: rootFiles } }),
             messages: [{ id: 'om_before', text: query?.pageToken ? '更早的内容' : '先前的标记历史', createdAt: 10 }],
             nextPageToken: query?.pageToken ? undefined : 'feishu-page-2',
           };
@@ -61,7 +64,10 @@ async function setup(
       return { type: 'uploaded_file' as const, fileName, mimeType, size: bytes.length,
         id: 'u' + uploads.length, path: '/fixture/' + fileName };
     },
-    async resolve() { return { workspaceId: 'workspace', agentId: 'agent' }; },
+    async resolve(_route, title) {
+      resolved.push(title);
+      return { workspaceId: 'workspace', agentId: 'agent' };
+    },
     async run(_agent, key, text, _recovering, options) {
       try {
         runs.push(text);
@@ -89,7 +95,7 @@ async function setup(
   });
   await bridge.start();
   return {
-    reads, downloads, uploads, runs, replies,
+    rootFiles, store, reads, downloads, uploads, runs, replies, resolved,
     accept,
     async delivered() {
       for (let i = 0; i < 100 && !replies.length; i++) await delay(30);
@@ -160,6 +166,7 @@ test('关闭附件时不下载，纯附件不派发，图文保留独立文字�
     await app.delivered();
     assert.deepEqual(app.downloads, []);
     assert.deepEqual(app.runs, text ? [text] : []);
+    if (!text) assert.deepEqual(app.resolved, []);
     assert.match(app.replies.at(-1)!, /未启用/);
   }
 });
@@ -194,7 +201,7 @@ test('纯图片进入原聊天，提示接续已有任务或询问用途，全�
   await app.delivered();
   assert.match(app.runs[0], /前文.*询问/);
   const failed = await setup(t, async () => {});
-  await failed.accept({ ...dm, text: '[图片1]', attachments: [{ ...image, key: 'failed' }] });
+  await failed.accept({ ...dm, text: '', attachments: [{ ...image, key: 'failed' }] });
   await failed.delivered();
   assert.deepEqual(failed.runs, []);
   assert.match(failed.replies[0], /失败/);
@@ -240,4 +247,44 @@ test('首帖工具拒绝自选消息 ID，并在活动回合中合并随消息�
     rootId: 'om_root', mentioned: true, attachments: Array.from({ length: 10 }, (_, i) => ({ ...image, key: 'k' + i })) });
   await app.delivered();
   assert.equal(app.downloads.length, 10);
+});
+
+test('解绑后只有真正提交过引用附件的聊天受历史来源限制', async t => {
+  for (const enabled of [false, true]) {
+    const { store, ...app } = await setup(t, async () => {}, enabled);
+    await app.accept({ ...dm, text: '', parentId: 'om_doc' });
+    await app.delivered();
+    const config = store.list()[0];
+    store.save({ ...config, route: { kind: 'agent', agentId: 'agent', share: false } });
+    store.accept('bot', { ...dm, id: 'om_new', senderId: 'other', chatId: 'other' });
+    const [job] = store.pending();
+    const bind = () => store.bind(job, store.binding(job).key, { workspaceId: 'workspace', agentId: 'agent' });
+    if (enabled) assert.throws(bind, /历史/);
+    else assert.doesNotThrow(bind);
+  }
+});
+
+test('首帖工具缺少一张图时，对模型和用户都说明缺失项', async t => {
+  const app = await setup(t, async (bridge, key) => {
+    const result = await bridge.readRootAttachments('agent', key, async () => true, [1, 2]);
+    assert.match(result, /不要.*缺失/);
+  });
+  app.rootFiles.splice(0, 1, image, { ...image, key: 'failed' });
+  await app.accept({ ...request, kind: 'group', chatId: 'group', threadId: 'omt_current',
+    rootId: 'om_root', mentioned: true });
+  await app.delivered();
+  assert.match(app.replies[0], /首帖附件2下载失败/);
+  assert.doesNotMatch(app.replies[0], /fixture|private-resource-key/);
+});
+
+test('下载图文期间关闭接收，停止取件且仍回答独立文字', async t => {
+  const app = await setup(t, async () => {}, true, {}, store => {
+    store.save({ ...store.list()[0], feishuAttachments: false });
+  });
+  await app.accept({ ...dm, attachments: [image, { ...image, key: 'second' }] });
+  await app.delivered();
+  assert.deepEqual(app.runs, ['请继续']);
+  assert.equal(app.downloads.length, 1);
+  assert.equal(app.uploads.length, 0);
+  assert.match(app.replies[0], /未启用/);
 });

@@ -96,3 +96,17 @@ test('群内 @ 加单图不作为空 @ 丢弃，话题回复不隐式引用首�
   assert.equal(incoming.parentId, undefined);
   verifyGroupRouting('feishu', { appId: 'fake', appSecret: 'fake' }, incoming);
 });
+
+test('同一张图片在富文本中重复出现时沿用首次序号，纯图不虚构用户文字', () => {
+  const message = (content: unknown[]) => feishuMessage({
+    sender: { sender_type: 'user', sender_id: { open_id: 'user' } },
+    message: { message_type: 'post', message_id: 'om', chat_type: 'p2p', chat_id: 'oc',
+      content: JSON.stringify({ content: [content] }) },
+  }, 'bot')!;
+  const first = { tag: 'img', image_key: 'img_1' };
+  const post = message([{ tag: 'text', text: '对比' }, first, { tag: 'img', image_key: 'img_2' }, first]);
+  assert.equal(post.text, '对比[图片1][图片2][图片1]');
+  assert.equal(post.attachments?.length, 2);
+  assert.equal(message([first]).text, '');
+  assert.equal(message([{ tag: 'text', text: '[图片1]' }, first]).text, '[图片1][图片1]');
+});

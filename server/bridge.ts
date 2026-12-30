@@ -1,7 +1,7 @@
 import { setTimeout, setInterval, clearInterval, clearTimeout } from 'node:timers';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { ActionError, ArchivedProjectWorkspaceError, CanceledTurnError, PaseoUnavailableError, ReactionRejectedError, RouteReviewError } from './errors.ts';
-import { transferAttachments, type AttachmentHost } from './attachments.ts';
+import { attachmentsDisabled, resourceId, transferAttachments, type AttachmentHost } from './attachments.ts';
 import { RunProgress } from './progress.ts';
 import { feishuHistoryContext, formatHistory, type HistoryToolResult } from './history-context.ts';
 import { credentialIdentity } from '../shared/channel-fields.ts';
@@ -42,6 +42,8 @@ interface Live {
   connectionError?: ConnectionError;
   retry?: ReturnType<typeof setTimeout>;
 }
+const missingFileInstruction = '只处理可独立完成的部分，不要执行依赖缺失附件的操作，请用户补发。';
+const attachmentOnlyPrompt = '用户仅发送了附件。若前文已有明确任务请接续处理，否则询问用户希望如何处理。';
 const nameLookupBatchSize = 8;
 const dingtalkAvatarAttemptLimit = 5;
 type AvatarGroup = { chatId: string; robotCode?: string };
@@ -382,6 +384,11 @@ export class Bridge {
       const scope = JSON.stringify([job.bot, job.scope]);
       if (scopes.has(scope)) continue;
       scopes.add(scope);
+      if (!job.target && job.answer === undefined && job.message.attachments?.length &&
+          !job.message.text.trim() && !this.store.attachmentsEnabled(job.bot)) {
+        job.failed = true;
+        job.answer = attachmentsDisabled;
+      }
       const binding = !job.target && job.answer === undefined ? this.store.binding(job) : undefined;
       // New workspace/project agents use the durable binding key as their host agent ID.
       const knownAgent = job.target?.agentId ?? binding?.previous?.agentId;
@@ -548,7 +555,8 @@ export class Bridge {
     const check = () => {
       if (this.stopped || signal?.aborted || this.live.get(job.bot)?.transport !== transport ||
           !this.store.pendingHistoryJob(agent, key) || !this.store.canReadFeishuHistory(job, agent)) throw outside;
-      if (!this.store.attachmentsEnabled(job.bot)) throw new ActionError('此连接已关闭附件接收。');
+      if (!this.store.attachmentsEnabled(job.bot)) throw new ActionError(attachmentsDisabled);
+      return true;
     };
     if (this.readingRoot.has(job.seq)) throw new ActionError('本轮正在读取附件，请稍后重试。');
     this.readingRoot.add(job.seq);
@@ -563,18 +571,20 @@ export class Bridge {
           throw new ActionError('首帖附件序号无效或原文件已变更。');
         return { ...file, messageId: root.id, label: '首帖附件' + index };
       });
-      const saved = this.store.rootFiles(job.seq);
+      const { files: saved, notices } = this.store.rootAttachments(job.seq);
       const result = await transferAttachments(refs, transport, this.host, check, [...(job.files ?? []), ...saved], signal);
       if (!await ownsTurn(job)) throw outside;
       check();
       if (!this.store.claimFeishuHistory(job, agent)) throw outside;
       saved.push(...result.files);
-      if (result.files.length) this.store.saveRootFiles(job.seq, saved);
+      this.store.saveRootAttachments(job.seq, saved, [...notices, ...result.notices]);
+      const available = new Map([...(job.files ?? []), ...saved].map(entry => [resourceId(entry), entry.file]));
       const files = refs.flatMap(ref => {
-        const match = saved.find(row => row.resource === JSON.stringify([root.id, ref.key]));
-        return match ? [{ label: ref.label, type: ref.type, path: match.file.path }] : [];
+        const match = available.get(resourceId(ref));
+        return match ? [{ label: ref.label, type: ref.type, path: match.path }] : [];
       });
-      return JSON.stringify({ files, notices: result.notices });
+      return JSON.stringify({ files, notices: result.notices,
+        instruction: result.notices.length ? missingFileInstruction : undefined });
     } finally {
       this.readingRoot.delete(job.seq);
     }
@@ -593,29 +603,24 @@ export class Bridge {
         if (!this.store.canReadFeishuHistory(job, agent)) throw new ActionError('当前聊天无法读取引用附件。');
         const quoted = await transport.readAttachments!(job.message, parentId);
         check();
-        if (quoted.length && !this.store.claimFeishuHistory(job, agent)) throw new ActionError('引用附件不可用。');
+        if (quoted.length && !this.store.canReadFeishuHistory(job, agent)) throw new ActionError('引用附件不可用。');
         refs.push(...quoted.map((file, i) => ({ ...file, messageId: parentId, label: '引用附件' + (i + 1) })));
       } catch (error) {
         notices.push(error instanceof ActionError ? error.publicMessage : '引用消息读取失败。');
       }
     }
     check();
-    if (refs.length && !this.store.attachmentsEnabled(job.bot)) {
-      notices.push('此飞书连接未启用「接收图片和文件」。');
-      job.files = [];
-    } else {
-      const result = await transferAttachments(refs, transport, this.host, () => {
-        check();
-        if (!this.store.attachmentsEnabled(job.bot)) throw new ActionError('此连接已关闭附件接收。');
-      });
-      job.files = result.files;
-      notices.push(...result.notices);
-    }
+    const result = await transferAttachments(refs, transport, this.host, () => {
+      check();
+      return this.store.attachmentsEnabled(job.bot);
+    });
     check();
+    job.files = result.files;
+    notices.push(...result.notices);
     job.attachmentNotice = notices.join('\n');
-    if (!job.message.text.replace(/\[图片\d+\]/g, '').trim()) {
+    if (!job.message.text.trim()) {
       if (!job.files.length) throw new ActionError(job.attachmentNotice || '请说明要处理的内容。');
-      job.message.text = '用户仅发送了附件。若前文已有明确任务请接续处理，否则询问用户希望如何处理。';
+      job.message.text = attachmentOnlyPrompt;
     }
     this.store.update(job);
   }
@@ -682,23 +687,31 @@ export class Bridge {
       let result;
       let needsRouteReview = false;
       try {
-        if (settings.channel === 'feishu') await this.prepareFeishuHistory(job, agent, transport);
-        if (settings.channel === 'feishu') await this.prepareAttachments(job, agent, transport);
-        result = await this.host.run(agent, job.key, job.message.text, recovering, {
+        if (settings.channel === 'feishu') {
+          await this.prepareFeishuHistory(job, agent, transport);
+          await this.prepareAttachments(job, agent, transport);
+        }
+        const options: RunOptions = {
           historyContext: [
             job.history?.context,
             job.files?.length && '本轮附件顺序为 ' + job.files.map(entry => entry.label).join('、') + '。不要在回复中展示主机路径。',
-            job.attachmentNotice && job.attachmentNotice + '只处理可独立完成的部分，不要执行依赖缺失附件的操作，请用户补发。',
+            job.attachmentNotice && job.attachmentNotice + missingFileInstruction,
           ].filter(Boolean).join('\n') || undefined,
           files: job.files?.map(entry => entry.file),
           turnId: job.turnId,
           projectWorkspaceId: job.route.kind === 'project' ? job.target?.workspaceId : undefined,
           beforeSubmit: () => {
-            if (job.files?.length && !this.store.attachmentsEnabled(job.bot))
-              throw new ActionError('此连接已关闭附件接收。');
+            if (job.files?.length && !this.store.attachmentsEnabled(job.bot)) {
+              if (job.started || job.message.text === attachmentOnlyPrompt) throw new ActionError(attachmentsDisabled);
+              job.attachmentNotice = attachmentsDisabled;
+              job.files = [];
+              options.files = [];
+              options.historyContext = [job.history?.context, attachmentsDisabled + missingFileInstruction].join('\n');
+            }
             if (job.started && !job.hostConnectionFailures) return;
             if (!job.started) {
-              if (job.history?.hasMessages && !this.store.claimFeishuHistory(job, agent)) {
+              const quoted = job.files?.some(entry => entry.messageId !== job.message.id);
+              if ((job.history?.hasMessages || quoted) && !this.store.claimFeishuHistory(job, agent)) {
                 throw new RouteReviewError('当前聊天的飞书历史来源已改变，请选择独立聊天。');
               }
               job.started = true;
@@ -719,7 +732,8 @@ export class Bridge {
             ? (stage, tools, toolCalls, timeline) => progress.observe(stage, tools, toolCalls, timeline)
             : undefined,
           assertCurrent: () => this.assertCurrent(job),
-        });
+        };
+        result = await this.host.run(agent, job.key, job.message.text, recovering, options);
       } catch (error) {
         if (error instanceof ArchivedProjectWorkspaceError) {
           this.rebuildArchivedWorkspace(job);
@@ -769,8 +783,9 @@ export class Bridge {
         !job.failed && this.store.rebuildNotice(job)
           ? `已创建新工作区，本次从新对话开始。\n\n${result.text || '本轮已完成。'}`
           : result.text;
-      if (job.attachmentNotice && job.answer !== job.attachmentNotice)
-        job.answer = job.attachmentNotice + '\n\n' + job.answer;
+      const notices = job.history?.root ? this.store.rootAttachments(job.seq).notices : [];
+      if (job.attachmentNotice && job.answer !== job.attachmentNotice) notices.unshift(job.attachmentNotice);
+      if (notices.length) job.answer = notices.join('\n') + '\n\n' + job.answer;
       job.answeredAt = Date.now();
       if (needsRouteReview) {
         if (!this.store.saveRouteFailure(job)) return;

@@ -136,7 +136,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS route_issues (binding_key TEXT PRIMARY KEY REFERENCES bindings(key) ON DELETE CASCADE);
       CREATE TABLE IF NOT EXISTS rebuild_notices (binding_key TEXT PRIMARY KEY REFERENCES bindings(key) ON DELETE CASCADE);
       CREATE TABLE IF NOT EXISTS jobs (${jobColumns});
-      CREATE TABLE IF NOT EXISTS feishu_root_files (seq INTEGER PRIMARY KEY REFERENCES jobs ON DELETE CASCADE, files TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS feishu_root_attachments (seq INTEGER PRIMARY KEY REFERENCES jobs ON DELETE CASCADE, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS reply_issues (bot TEXT PRIMARY KEY REFERENCES bots ON DELETE CASCADE, last_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS deliveries (seq INTEGER PRIMARY KEY REFERENCES jobs ON DELETE CASCADE,summary TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS canceled_turns (seq INTEGER REFERENCES jobs ON DELETE CASCADE,
@@ -676,12 +676,13 @@ export class Store {
     });
   }
   // Tool calls and progress updates write independently during a running turn.
-  rootFiles(seq: number): SavedAttachment[] {
-    const row = this.db.prepare('SELECT files FROM feishu_root_files WHERE seq=?').get(seq);
-    return row ? JSON.parse(String(row.files)) : [];
+  rootAttachments(seq: number): { files: SavedAttachment[]; notices: string[] } {
+    const row = this.db.prepare('SELECT data FROM feishu_root_attachments WHERE seq=?').get(seq);
+    return row ? JSON.parse(String(row.data)) : { files: [], notices: [] };
   }
-  saveRootFiles(seq: number, files: SavedAttachment[]) {
-    this.db.prepare('INSERT OR REPLACE INTO feishu_root_files(seq,files) VALUES(?,?)').run(seq, JSON.stringify(files));
+  saveRootAttachments(seq: number, files: SavedAttachment[], notices: string[]) {
+    this.db.prepare('INSERT OR REPLACE INTO feishu_root_attachments(seq,data) VALUES(?,?)')
+      .run(seq, JSON.stringify({ files, notices: [...new Set(notices)] }));
   }
   update(job: Job) {
     return this.db
@@ -721,7 +722,7 @@ export class Store {
       const completed = this.db
         .prepare('UPDATE jobs SET data=NULL WHERE seq=? AND data IS NOT NULL')
         .run(job.seq);
-      this.db.prepare('DELETE FROM feishu_root_files WHERE seq=?').run(job.seq);
+      this.db.prepare('DELETE FROM feishu_root_attachments WHERE seq=?').run(job.seq);
       this.db.prepare('DELETE FROM canceled_turns WHERE seq=?').run(job.seq);
       if (!completed.changes || !outcome) return;
       if (outcome === 'unconfirmed') this.recordIssue(job.bot);

@@ -102,12 +102,17 @@ function postText(body: unknown, attachments?: FeishuAttachment[], ownMentions?:
   ) as typeof post | undefined;
   if (!content || !Array.isArray(content.content)) return '';
   const title = typeof content.title === 'string' ? content.title : '';
+  let hasText = Boolean(title.trim());
+  const imageNumbers = new Map<string, number>();
   const lines = content.content.filter(Array.isArray).map((paragraph) => paragraph.map((node) => {
     if (node?.tag === 'img' && attachments) {
-      attachments.push({ type: 'image', key: node.image_key });
-      return '[图片' + attachments.length + ']';
+      if (!imageNumbers.has(node.image_key)) {
+        imageNumbers.set(node.image_key, attachments.push({ type: 'image', key: node.image_key }));
+      }
+      return '[图片' + imageNumbers.get(node.image_key) + ']';
     }
     if (node?.tag === 'at' && ownMentions?.includes(node.user_id)) return '';
+    if (node?.tag === 'at' || (typeof node?.text === 'string' && node.text.trim())) hasText = true;
     if (typeof node?.text === 'string') return node.text;
     if (node?.tag === 'at') {
       const name = typeof node.user_name === 'string' ? node.user_name.trim() : '';
@@ -120,6 +125,7 @@ function postText(body: unknown, attachments?: FeishuAttachment[], ownMentions?:
     if (node?.tag === 'media') return '[视频]';
     return '';
   }).join('')).filter(Boolean);
+  if (attachments?.length && !hasText) return '';
   return [title, ...lines].filter(Boolean).join('\n');
 }
 

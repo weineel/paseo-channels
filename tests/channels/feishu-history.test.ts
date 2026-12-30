@@ -262,3 +262,13 @@ test('从话题首帖补查附件索引，普通跟帖不读取文件内容', as
   assert.doesNotMatch(JSON.stringify(preview.messages), /secret-image/);
   assert.deepEqual(requests, [messagesUrl, messagesUrl + '/om_root']);
 });
+
+test('SDK 解压后仅返回流时仍按 HTTP 状态识别图片', async t => {
+  const { Readable } = await import('node:stream');
+  const { transport } = await startTransport(t, (request: Request & { validateStatus?: (code: number) => boolean }) => {
+    request.validateStatus?.(200);
+    return Readable.from([Buffer.from('89504e470d0a1a0a', 'hex')]);
+  });
+  const result = await transport.downloadAttachment!('om_image', { type: 'image', key: 'img_1' });
+  assert.equal(result.mimeType, 'image/png');
+});
