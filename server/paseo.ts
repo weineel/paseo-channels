@@ -16,7 +16,7 @@ import {
   type PaseoAgent,
 } from '@getpaseo/client';
 import { createHostClient, parseHostTarget } from '@getpaseo/client/node';
-import type { ProgressTimelineItem, ProgressToolCalls } from '../shared/channel.ts';
+import type { AttachmentContent, ProgressTimelineItem, ProgressToolCalls } from '../shared/channel.ts';
 import type { Catalog, Launch, Options, Route } from '../shared/model.ts';
 import { collectToolCalls, describeProgressTimeline, describeToolProgress } from './tool-progress.ts';
 
@@ -25,7 +25,9 @@ const quiet = { debug() {}, info() {}, warn() {}, error() {} };
 type Binding = { workspaceId: string; agentId: string };
 type Page = Awaited<ReturnType<PaseoAgentHandle['timeline']['refetch']>>;
 type InspectWorkspaceRecovery = ReturnType<typeof createHostClient>['inspectWorkspaceRecovery'];
+export type UploadedFile = NonNullable<Awaited<ReturnType<ReturnType<typeof createHostClient>['uploadFile']>>['file']>;
 export interface RunOptions {
+  files?: UploadedFile[];
   historyContext?: string;
   turnId?: string;
   projectWorkspaceId?: string;
@@ -392,6 +394,18 @@ export class PaseoHost {
     }
   }
 
+  async uploadAttachment(content: AttachmentContent): Promise<UploadedFile> {
+    const client = await this.#connect();
+    try {
+      const result = await client.uploadFile(content);
+      if (!result.file || result.error) throw new ActionError('Paseo 未能保存附件。');
+      return result.file;
+    } finally {
+      this.#clients.delete(client);
+      await client.close();
+    }
+  }
+
   catalog(): Promise<Catalog> {
     return this.#withApi(async (api) => {
       const [agentEntries, workspaceEntries, projectList, config, available] = await Promise.all([
@@ -592,14 +606,16 @@ export class PaseoHost {
           this.#stop.signal.throwIfAborted();
           options.assertCurrent?.();
           options.beforeSubmit?.();
+          const attachments = [
+            ...(options.historyContext ? [{
+              type: 'text', mimeType: 'text/plain', contextKind: 'chat_history', text: options.historyContext,
+            } as const] : []),
+            ...(options.files ?? []),
+          ];
           await agent.send(text, {
             messageId,
             activeTurnBehavior: 'queue',
-            ...(options.historyContext && {
-              attachments: [{
-                type: 'text', mimeType: 'text/plain', contextKind: 'chat_history', text: options.historyContext,
-              }],
-            }),
+            ...(attachments.length && { attachments }),
           });
         }
         let unsettledAt: number | undefined;

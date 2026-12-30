@@ -6,6 +6,7 @@ export interface HistoryToolResult {
   nextPageToken?: string;
 }
 
+export const rootAttachmentToolName = 'read_feishu_root_attachments';
 export const feishuHistoryToolName = 'read_feishu_history';
 const historyTextLimit = 1_200;
 
@@ -38,6 +39,13 @@ export function feishuHistoryContext(
     );
   } else {
     instructions.push('本轮无法读取飞书历史。若回答依赖这部分记录，请说明需要在 Paseo 选择独立的聊天。');
+  }
+  if (preview?.root) {
+    const names = preview.root.attachments.map((file, i) => [i + 1, file.type, file.name]);
+    instructions.push(
+      '首帖附件清单（序号、类型、文件名）' + JSON.stringify(names),
+      `仅在需要时用 ${rootAttachmentToolName} 获取当前话题首帖附件，传入 requestKey ${key} 和所需序号 indexes。目标不明确时先询问。用文件或看图工具读取返回的文件，不展示主机路径，无法读取时明确说明。`,
+    );
   }
   if (preview) instructions.push('当前话题的近期历史', JSON.stringify(formatHistory(preview)));
   return instructions.join('\n');

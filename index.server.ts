@@ -19,7 +19,7 @@ import { Store } from './server/store.ts';
 import { Bridge } from './server/bridge.ts';
 import { adapters } from './server/channels/index.ts';
 import { PaseoHost } from './server/paseo.ts';
-import { feishuHistoryTool } from './server/history-tool.ts';
+import { feishuHistoryTool, feishuRootAttachmentTool } from './server/history-tool.ts';
 import { dataDirectory, paseoHome } from './server/data.ts';
 
 export default function contribute(server: PluginServerContext) {
@@ -51,9 +51,10 @@ export default function contribute(server: PluginServerContext) {
   );
   server.handle(branchesRpc, ({ projectId }) => host.branches(projectId));
   const historyTool = feishuHistoryTool(bridge);
+  const attachmentTool = feishuRootAttachmentTool(bridge);
   const removeOpenHook = server.addHook('agent.open.before', async ({ request }) => {
     if (request.purpose === 'interactive' && !request.background) {
-      return { ...request, tools: [...request.tools, historyTool] };
+      return { ...request, tools: [...request.tools, historyTool, attachmentTool] };
     }
   });
   const removeTurnHook = server.addHook('agent.turn.after', async ({ agent, turnId, outcome }) => {

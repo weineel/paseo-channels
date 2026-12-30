@@ -4,6 +4,10 @@ Connect Feishu, DingTalk, Discord, or Telegram bots to Paseo for instant messagi
 
 New and copied connection drafts can create bots from the connection form. Feishu supports QR authorization and fills the App ID and App Secret after confirmation. Telegram links to BotFather. DingTalk and Discord provide their official creation links and require manual credential entry.
 
+### Feishu images and files
+
+Feishu connections accept images and files by default, including after an upgrade. Turn this off in connection settings. Users can include images with a question or reply directly to a file. In a topic, the agent can fetch files from the first post when needed. Each request allows up to 10 attachments, 20 MiB each and 50 MiB total. Files may remain on the Paseo host and their contents may be sent to your model provider.
+
 ### Progress and replies
 
 Each connection can post progress as the agent works. Choose between stages alone and stages with tool names, and place the final answer in the progress message or send it separately. Feishu cards stream reply text alongside tool calls and collapse the completed execution details above the final answer. DingTalk supports an optional interactive card template and falls back to text.

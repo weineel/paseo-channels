@@ -61,3 +61,38 @@ test('Feishu uses only a valid nested message creation time', () => {
     );
   }
 });
+
+test('群内 @ 的富文本保留图文顺序，文件私聊与直接引用可进入同一请求', () => {
+  const sender = { sender_type: 'user', sender_id: { open_id: 'ou_user' } };
+  const message = {
+    message_type: 'post', message_id: 'om_post', chat_type: 'group', chat_id: 'oc_group',
+    parent_id: 'om_parent', root_id: 'om_root',
+    mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot' }, name: '助手' }],
+    content: JSON.stringify({ title: '对比', content: [
+      [{ tag: 'at', user_id: '@_user_1' }, { tag: 'text', text: '之前' }],
+      [{ tag: 'img', image_key: 'img_a' }],
+      [{ tag: 'text', text: '之后' }, { tag: 'img', image_key: 'img_b' }],
+    ] }),
+  };
+  assert.equal(feishuMessage({ sender, message }, 'other'), null);
+  const post = feishuMessage({ sender, message }, 'ou_bot');
+  assert.equal(post?.text, '对比\n之前\n[图片1]\n之后[图片2]');
+  assert.deepEqual(post?.attachments?.map(a => a.key), ['img_a', 'img_b']);
+  assert.equal(post?.parentId, 'om_parent');
+  const file = feishuMessage({ sender, message: { ...message, chat_type: 'p2p',
+    message_type: 'file', content: '{"file_name":"预算.xlsx","file_key":"file_1"}' } }, 'ou_bot');
+  assert.deepEqual(file?.attachments, [{ type: 'file', key: 'file_1', name: '预算.xlsx' }]);
+});
+
+test('群内 @ 加单图不作为空 @ 丢弃，话题回复不隐式引用首帖', () => {
+  const incoming = feishuMessage({
+    sender: { sender_type: 'user', sender_id: { open_id: 'ou_user' } },
+    message: {
+      message_id: 'om_image', message_type: 'image', content: '{"image_key":"img_a"}',
+      chat_id: 'oc_group', chat_type: 'group', thread_id: 'omt_t', parent_id: 'om_root', root_id: 'om_root',
+      mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot' }, name: '助手' }],
+    },
+  }, 'ou_bot')!;
+  assert.equal(incoming.parentId, undefined);
+  verifyGroupRouting('feishu', { appId: 'fake', appSecret: 'fake' }, incoming);
+});

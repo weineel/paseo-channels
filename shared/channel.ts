@@ -2,6 +2,16 @@ import type { ConnectionError } from './model.ts';
 
 export type Channel = 'feishu' | 'dingtalk' | 'discord' | 'telegram';
 export type Credentials = Record<string, string>;
+export interface FeishuAttachment {
+  type: 'image' | 'file';
+  key: string;
+  name?: string;
+}
+export interface AttachmentContent {
+  fileName: string;
+  mimeType: string;
+  bytes: Uint8Array;
+}
 export interface Incoming {
   id: string;
   chatId: string;
@@ -13,6 +23,8 @@ export interface Incoming {
   sentAt?: number;
   threadId?: string;
   rootId?: string;
+  parentId?: string;
+  attachments?: FeishuAttachment[];
   chatName?: string;
   /** Opaque reply routing data (may contain secrets). Never include in settings or logs. */
   replyData?: Record<string, string>;
@@ -28,6 +40,7 @@ export interface HistoryMessage {
   sender?: string;
 }
 export interface HistoryResult {
+  root?: { id: string; attachments: FeishuAttachment[] };
   status: 'ok' | 'partial' | 'permission' | 'unavailable';
   messages: HistoryMessage[];
   nextPageToken?: string;
@@ -86,6 +99,8 @@ export interface Transport {
   ): Promise<string | undefined>;
   /** Optional display name lookup for a sender, regardless of conversation kind. */
   senderName?(senderId: string): Promise<string | undefined>;
+  downloadAttachment?(messageId: string, file: FeishuAttachment, signal?: AbortSignal): Promise<AttachmentContent>;
+  readAttachments?(message: Incoming, messageId: string): Promise<FeishuAttachment[]>;
   readHistory?(message: Incoming, query?: HistoryQuery): Promise<HistoryResult>;
   acknowledge?(
     message: Incoming,

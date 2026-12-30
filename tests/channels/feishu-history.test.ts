@@ -206,3 +206,59 @@ test('飞书历史区分无记录、权限不足、网络异常与只取得部�
   assert.equal(partial.status, 'partial');
   assert.deepEqual(partial.messages.map(({ id }) => id), ['visible_reply']);
 });
+
+test('直接引用只能读取同一会话内未撤回原消息的文件', async t => {
+  const source: Incoming = { kind: 'group', id: 'om_now', senderId: 'ou_a', chatId: 'oc_group',
+    mentioned: true, text: '总结', parentId: 'om_doc', sentAt: 2000 };
+  let extra: Record<string, unknown> = {};
+  const { transport } = await startTransport(t, request => {
+    assert.equal(request.url, messagesUrl + '/om_doc');
+    return { code: 0, data: { items: [historyItem('om_doc', 1000, {
+      thread_id: undefined, root_id: undefined, msg_type: 'file',
+      body: { content: '{"file_key":"file_doc","file_name":"报告.pdf"}' }, ...extra,
+    })] } };
+  });
+  assert.deepEqual(await transport.readAttachments!(source, 'om_doc'), [
+    { type: 'file', key: 'file_doc', name: '报告.pdf' },
+  ]);
+  for (extra of [{ chat_id: 'other' }, { deleted: true }, { thread_id: 'other', parent_id: 'om_x' }]) {
+    await assert.rejects(transport.readAttachments!(source, 'om_doc'));
+  }
+});
+
+test('飞书下载使用对应的消息和资源，按实际字节限流，拒绝保密消息', async t => {
+  const { Readable } = await import('node:stream');
+  let size = 20 * 1024 * 1024;
+  let received: Request | undefined;
+  const { transport } = await startTransport(t, request => {
+    received = request;
+    const data = size ? Buffer.alloc(size) : Buffer.from('{"code":234038}');
+    return Object.assign(Readable.from([data]), { statusCode: size ? 200 : 400, headers: {} });
+  });
+  const file = { type: 'file' as const, key: 'file_1', name: '../报告.pdf' };
+  const content = await transport.downloadAttachment!('om_doc', file);
+  assert.equal(content.bytes.length, size);
+  assert.equal(content.fileName, '报告.pdf');
+  assert.equal(received?.url, messagesUrl + '/om_doc/resources/file_1');
+  assert.deepEqual(received?.params, { type: 'file' });
+  size++;
+  await assert.rejects(transport.downloadAttachment!('om_doc', file), /20 MiB/);
+  size = 0;
+  await assert.rejects(transport.downloadAttachment!('om_doc', file), /保密/);
+});
+
+test('从话题首帖补查附件索引，普通跟帖不读取文件内容', async t => {
+  const requests: string[] = [];
+  const { transport } = await startTransport(t, request => {
+    requests.push(request.url);
+    return { code: 0, data: { items: request.url === messagesUrl ? [] : [
+      historyItem('om_root', 1000, { root_id: undefined, sender: { id: 'member' }, msg_type: 'post',
+        body: { content: '{"content":[[{"tag":"img","image_key":"secret-image"}]]}' } }),
+    ] } };
+  });
+  const preview = await transport.readHistory!({ id: 'om_trigger', chatId: 'oc_group', threadId: 'omt_topic',
+    kind: 'group', text: '你好', senderId: 'ou_a', mentioned: true, rootId: 'om_root', sentAt: 3000 }, { preview: true });
+  assert.deepEqual(preview.root, { id: 'om_root', attachments: [{ type: 'image', key: 'secret-image' }] });
+  assert.doesNotMatch(JSON.stringify(preview.messages), /secret-image/);
+  assert.deepEqual(requests, [messagesUrl, messagesUrl + '/om_root']);
+});

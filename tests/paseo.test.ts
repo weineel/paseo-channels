@@ -821,3 +821,23 @@ test('已注册 Git 项目的仓库丢失时，基准分支读取提示检查设
     error instanceof RouteReviewError && error.publicMessage.includes('Git 仓库'),
   );
 });
+
+test('同一次排队提交原文、历史和 Paseo 原生附件', async () => {
+  const file = { type: 'uploaded_file', role: 'image', path: '/fixture/p.png', id: 'u',
+    fileName: 'p.png', mimeType: 'image/png', size: 7 } as const;
+  const sent: unknown[] = [];
+  const agent = {
+    send: async (...args: unknown[]) => { sent.push(args); },
+    timeline: { refetch: async () => ({
+      entries: [
+        { turnId: 'turn', item: { type: 'user_message', clientMessageId: 'm', text: '看图' } },
+        { turnId: 'turn', item: { type: 'assistant_message', text: '已看' } },
+      ], agent: { status: 'idle' }, hasOlder: false,
+    }) },
+  };
+  const host = new PaseoHost({ api: { agents: { ref: () => agent } } as never });
+  await host.run('agent', 'm', '看图', false, { historyContext: '前文', files: [file] });
+  assert.deepEqual(sent, [['看图', { messageId: 'm', activeTurnBehavior: 'queue',
+    attachments: [{ type: 'text', mimeType: 'text/plain', contextKind: 'chat_history', text: '前文' }, file],
+  }]]);
+});

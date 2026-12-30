@@ -1,6 +1,7 @@
 import { setTimeout, setInterval, clearInterval, clearTimeout } from 'node:timers';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { ActionError, ArchivedProjectWorkspaceError, CanceledTurnError, PaseoUnavailableError, ReactionRejectedError, RouteReviewError } from './errors.ts';
+import { transferAttachments, type AttachmentHost } from './attachments.ts';
 import { RunProgress } from './progress.ts';
 import { feishuHistoryContext, formatHistory, type HistoryToolResult } from './history-context.ts';
 import { credentialIdentity } from '../shared/channel-fields.ts';
@@ -18,7 +19,7 @@ import {
 import { Store, hostFailureThreshold, type BoundAgent, type Job } from './store.ts';
 import type { RunOptions } from './paseo.ts';
 
-interface Host {
+interface Host extends AttachmentHost {
   resolve(
     route: Route,
     title: string,
@@ -46,6 +47,7 @@ const dingtalkAvatarAttemptLimit = 5;
 type AvatarGroup = { chatId: string; robotCode?: string };
 
 export class Bridge {
+  private readingRoot = new Set<number>();
   private live = new Map<string, Live>();
   private active = new Map<string, Promise<void>>();
   private waiting = new Map<number, number>();
@@ -525,11 +527,96 @@ export class Bridge {
     this.assertCurrent(job);
     if (this.live.get(job.bot)?.transport !== transport) throw new Error('飞书连接已更新，需要重新准备历史。');
     const allowed = this.store.canReadFeishuHistory(job, agent);
+    if (preview && 'root' in preview && !this.store.attachmentsEnabled(job.bot)) delete preview.root;
     job.history = {
+      root: allowed && preview && 'root' in preview ? preview.root : undefined,
       context: feishuHistoryContext(job.message, job.key, allowed, allowed ? preview : undefined),
       hasMessages: allowed && Boolean(preview?.messages.length),
       cursorKey: randomBytes(32).toString('base64url'),
     };
+    this.store.update(job);
+  }
+  async readRootAttachments(
+    agent: string, key: string, ownsTurn: (job: Job) => Promise<boolean>, indexes: number[], signal?: AbortSignal,
+  ) {
+    const outside = new ActionError('仅可在当前飞书话题回合读取首帖附件。');
+    if (this.stopped || signal?.aborted) throw outside;
+    const job = this.store.pendingHistoryJob(agent, key);
+    const root = job?.history?.root;
+    const transport = job && this.live.get(job.bot)?.transport;
+    if (!job || !root || !job.message.threadId || !transport?.readAttachments) throw outside;
+    const check = () => {
+      if (this.stopped || signal?.aborted || this.live.get(job.bot)?.transport !== transport ||
+          !this.store.pendingHistoryJob(agent, key) || !this.store.canReadFeishuHistory(job, agent)) throw outside;
+      if (!this.store.attachmentsEnabled(job.bot)) throw new ActionError('此连接已关闭附件接收。');
+    };
+    if (this.readingRoot.has(job.seq)) throw new ActionError('本轮正在读取附件，请稍后重试。');
+    this.readingRoot.add(job.seq);
+    try {
+      if (!await ownsTurn(job)) throw outside;
+      check();
+      const current = await transport.readAttachments(job.message, root.id);
+      check();
+      const refs = indexes.map(index => {
+        const file = current[index - 1];
+        if (!file || file.key !== root.attachments[index - 1]?.key)
+          throw new ActionError('首帖附件序号无效或原文件已变更。');
+        return { ...file, messageId: root.id, label: '首帖附件' + index };
+      });
+      const saved = this.store.rootFiles(job.seq);
+      const result = await transferAttachments(refs, transport, this.host, check, [...(job.files ?? []), ...saved], signal);
+      if (!await ownsTurn(job)) throw outside;
+      check();
+      if (!this.store.claimFeishuHistory(job, agent)) throw outside;
+      saved.push(...result.files);
+      if (result.files.length) this.store.saveRootFiles(job.seq, saved);
+      const files = refs.flatMap(ref => {
+        const match = saved.find(row => row.resource === JSON.stringify([root.id, ref.key]));
+        return match ? [{ label: ref.label, type: ref.type, path: match.file.path }] : [];
+      });
+      return JSON.stringify({ files, notices: result.notices });
+    } finally {
+      this.readingRoot.delete(job.seq);
+    }
+  }
+  private async prepareAttachments(job: Job, agent: string, transport: Transport) {
+    const { id, attachments, parentId } = job.message;
+    if (job.started || job.files || (!attachments?.length && !parentId)) return;
+    const check = () => {
+      this.assertCurrent(job);
+      if (this.live.get(job.bot)?.transport !== transport) throw new Error('飞书连接已更新。');
+    };
+    const refs = (attachments ?? []).map((file, i) => ({ ...file, messageId: id, label: '附件' + (i + 1) }));
+    const notices: string[] = [];
+    if (parentId) {
+      try {
+        if (!this.store.canReadFeishuHistory(job, agent)) throw new ActionError('当前聊天无法读取引用附件。');
+        const quoted = await transport.readAttachments!(job.message, parentId);
+        check();
+        if (quoted.length && !this.store.claimFeishuHistory(job, agent)) throw new ActionError('引用附件不可用。');
+        refs.push(...quoted.map((file, i) => ({ ...file, messageId: parentId, label: '引用附件' + (i + 1) })));
+      } catch (error) {
+        notices.push(error instanceof ActionError ? error.publicMessage : '引用消息读取失败。');
+      }
+    }
+    check();
+    if (refs.length && !this.store.attachmentsEnabled(job.bot)) {
+      notices.push('此飞书连接未启用「接收图片和文件」。');
+      job.files = [];
+    } else {
+      const result = await transferAttachments(refs, transport, this.host, () => {
+        check();
+        if (!this.store.attachmentsEnabled(job.bot)) throw new ActionError('此连接已关闭附件接收。');
+      });
+      job.files = result.files;
+      notices.push(...result.notices);
+    }
+    check();
+    job.attachmentNotice = notices.join('\n');
+    if (!job.message.text.replace(/\[图片\d+\]/g, '').trim()) {
+      if (!job.files.length) throw new ActionError(job.attachmentNotice || '请说明要处理的内容。');
+      job.message.text = '用户仅发送了附件。若前文已有明确任务请接续处理，否则询问用户希望如何处理。';
+    }
     this.store.update(job);
   }
   private async run(job: Job, agent: string, transport: Transport) {
@@ -596,11 +683,19 @@ export class Bridge {
       let needsRouteReview = false;
       try {
         if (settings.channel === 'feishu') await this.prepareFeishuHistory(job, agent, transport);
+        if (settings.channel === 'feishu') await this.prepareAttachments(job, agent, transport);
         result = await this.host.run(agent, job.key, job.message.text, recovering, {
-          historyContext: job.history?.context,
+          historyContext: [
+            job.history?.context,
+            job.files?.length && '本轮附件顺序为 ' + job.files.map(entry => entry.label).join('、') + '。不要在回复中展示主机路径。',
+            job.attachmentNotice && job.attachmentNotice + '只处理可独立完成的部分，不要执行依赖缺失附件的操作，请用户补发。',
+          ].filter(Boolean).join('\n') || undefined,
+          files: job.files?.map(entry => entry.file),
           turnId: job.turnId,
           projectWorkspaceId: job.route.kind === 'project' ? job.target?.workspaceId : undefined,
           beforeSubmit: () => {
+            if (job.files?.length && !this.store.attachmentsEnabled(job.bot))
+              throw new ActionError('此连接已关闭附件接收。');
             if (job.started && !job.hostConnectionFailures) return;
             if (!job.started) {
               if (job.history?.hasMessages && !this.store.claimFeishuHistory(job, agent)) {
@@ -674,6 +769,8 @@ export class Bridge {
         !job.failed && this.store.rebuildNotice(job)
           ? `已创建新工作区，本次从新对话开始。\n\n${result.text || '本轮已完成。'}`
           : result.text;
+      if (job.attachmentNotice && job.answer !== job.attachmentNotice)
+        job.answer = job.attachmentNotice + '\n\n' + job.answer;
       job.answeredAt = Date.now();
       if (needsRouteReview) {
         if (!this.store.saveRouteFailure(job)) return;

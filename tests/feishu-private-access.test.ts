@@ -261,3 +261,18 @@ test('近期发件人包含 30 天内的既有群 @ 数据并仅展示最新 100
   t.mock.timers.tick(30 * day + 1);
   assert.deepEqual(store.recentSenders(id), []);
 });
+
+test('飞书附件默认开启，保存关闭后重新打开仍关闭', async (t) => {
+  const { normalizeConnection } = await import('../client/form.ts');
+  const { dir, store } = openStore(t);
+  store.save(connection, credentials, null);
+  const bot = store.list()[0];
+  assert.equal(normalizeConnection(bot).feishuAttachments, true);
+  store.save(normalizeConnection({ ...bot, feishuAttachments: false }), undefined, bot.revision);
+  const reopened = new Store(dir);
+  try {
+    assert.equal(reopened.list()[0].feishuAttachments, false);
+  } finally {
+    reopened.close();
+  }
+});

@@ -1,11 +1,12 @@
+import { downloadAttachment } from './feishu-download.ts';
 import { ReactionRejectedError } from '../errors.ts';
 import { loadSdk } from './sdk.ts';
 import type { Client, HttpInstance, WSClient } from '@larksuiteoapi/node-sdk';
-import { maxProgressSources, type ChannelAdapter, type Incoming, type ProgressToolCall, type ProgressView } from '../../shared/channel.ts';
+import { maxProgressSources, type ChannelAdapter, type FeishuAttachment, type Incoming, type ProgressToolCall, type ProgressView } from '../../shared/channel.ts';
 import type { ConnectionError } from '../../shared/model.ts';
 import { trustedAvatarUrl } from './avatar.ts';
 import { credential, diagnosticCodes, replyBatch, replyKey, textChunks } from './common.ts';
-import { readFeishuHistory } from './feishu-history.ts';
+import { parseFeishuContent, readAttachments, readFeishuHistory } from './feishu-history.ts';
 
 interface FeishuEvent {
   sender: { sender_type: string; sender_id?: { open_id?: string } };
@@ -18,6 +19,7 @@ interface FeishuEvent {
     content: string;
     thread_id?: string;
     root_id?: string;
+    parent_id?: string;
     mentions?: { key: string; name: string; id: { open_id?: string } }[];
   };
 }
@@ -46,7 +48,7 @@ export function feishuMessage({ sender, message }: FeishuEvent, ownId: string): 
     !senderId ||
     !message.message_id ||
     !message.chat_id ||
-    message.message_type !== 'text' ||
+    !['text', 'post', 'image', 'file'].includes(message.message_type) ||
     !['group', 'p2p'].includes(message.chat_type)
   )
     return null;
@@ -54,8 +56,10 @@ export function feishuMessage({ sender, message }: FeishuEvent, ownId: string): 
   const mentioned = mentions.some((entry) => entry.id?.open_id === ownId);
   if (message.chat_type === 'group' && !mentioned) return null;
   let text: string;
+  let attachments: FeishuAttachment[];
   try {
-    text = JSON.parse(message.content).text;
+    const ownMentions = mentions.filter(m => m.id?.open_id === ownId).map(m => m.key);
+    ({ text, attachments } = parseFeishuContent(message.message_type, message.content, [ownId, ...ownMentions]));
   } catch {
     return null;
   }
@@ -63,7 +67,9 @@ export function feishuMessage({ sender, message }: FeishuEvent, ownId: string): 
   // The event contains placeholders, e.g. @_user_1. Match the complete placeholder.
   const replacements = new Map(mentions.map((m) => [m.key, m.id.open_id === ownId ? '' : '@' + m.name]));
   text = text.replace(/@_user_\d+/g, (key) => replacements.get(key) ?? key).trim();
-  if (!text && message.chat_type === 'p2p') return null;
+  const parentId = !message.thread_id || (message.root_id && message.parent_id !== message.root_id)
+    ? message.parent_id : undefined;
+  if (!text && !attachments.length && !parentId && message.chat_type === 'p2p') return null;
   const createTime = message.create_time ?? '';
   const sentAt = /^\d+$/.test(createTime) ? Number(createTime) : 0;
   return {
@@ -73,6 +79,8 @@ export function feishuMessage({ sender, message }: FeishuEvent, ownId: string): 
     kind: message.chat_type === 'p2p' ? 'dm' : 'group',
     mentioned,
     text,
+    ...(attachments.length && { attachments }),
+    ...(parentId && { parentId }),
     ...(Number.isSafeInteger(sentAt) && sentAt > 0 ? { sentAt } : {}),
     threadId: message.thread_id,
     ...(message.thread_id && message.root_id ? { rootId: message.root_id } : {}),
@@ -478,6 +486,14 @@ export const feishu: ChannelAdapter = {
       },
       senderName(senderId) {
         return lookupName(senderNameUrl(senderId), true);
+      },
+      async downloadAttachment(id, file, signal) {
+        if (!client || stopped) throw new Error('飞书连接不可用。');
+        return downloadAttachment(client, id, file, signal);
+      },
+      async readAttachments(message, id) {
+        if (!client || stopped) throw new Error('飞书连接不可用。');
+        return readAttachments(client, message, id);
       },
       async readHistory(message, query) {
         if (!client || stopped) return { messages: [], status: 'unavailable' };

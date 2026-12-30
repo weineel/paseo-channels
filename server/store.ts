@@ -5,7 +5,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { ActionError, RouteReviewError } from './errors.ts';
 import { channelFields, credentialIdentity } from '../shared/channel-fields.ts';
 import { connection, connectionAvatar, type Connection, type PublicConnection, type Route } from '../shared/model.ts';
-import type { Credentials, Incoming, ReplyReceipt, ReplyStage } from '../shared/channel.ts';
+import type { SavedAttachment } from './attachments.ts';
+import type { Credentials, HistoryResult, Incoming, ReplyReceipt, ReplyStage } from '../shared/channel.ts';
 import { progressView, type JobProgress } from './progress.ts';
 
 export interface BoundAgent {
@@ -44,7 +45,9 @@ export interface Job {
   failed?: boolean;
   canceled?: boolean;
   progress?: JobProgress;
-  history?: { context: string; hasMessages: boolean; cursorKey: string };
+  files?: SavedAttachment[];
+  attachmentNotice?: string;
+  history?: { root?: HistoryResult['root']; context: string; hasMessages: boolean; cursorKey: string };
   answerDelivered?: boolean;
   cleanupAttempts?: number;
   completionRejected?: boolean;
@@ -133,6 +136,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS route_issues (binding_key TEXT PRIMARY KEY REFERENCES bindings(key) ON DELETE CASCADE);
       CREATE TABLE IF NOT EXISTS rebuild_notices (binding_key TEXT PRIMARY KEY REFERENCES bindings(key) ON DELETE CASCADE);
       CREATE TABLE IF NOT EXISTS jobs (${jobColumns});
+      CREATE TABLE IF NOT EXISTS feishu_root_files (seq INTEGER PRIMARY KEY REFERENCES jobs ON DELETE CASCADE, files TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS reply_issues (bot TEXT PRIMARY KEY REFERENCES bots ON DELETE CASCADE, last_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS deliveries (seq INTEGER PRIMARY KEY REFERENCES jobs ON DELETE CASCADE,summary TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS canceled_turns (seq INTEGER REFERENCES jobs ON DELETE CASCADE,
@@ -226,6 +230,10 @@ export class Store {
     const raw = this.db.prepare('SELECT credentials FROM bots WHERE id=?').get(id)?.credentials;
     return typeof raw === 'string' ? JSON.parse(raw) : undefined;
   }
+  attachmentsEnabled(id: string) {
+    const row = this.row(id);
+    return !!row && connection.parse(JSON.parse(row.spec)).feishuAttachments !== false;
+  }
   receiptSettings(id: string) {
     const row = this.row(id);
     if (row) {
@@ -284,6 +292,7 @@ export class Store {
       if (previous && previous.channel !== config.channel)
         throw new Error('已有连接的渠道不能更改。');
       if (config.channel !== 'feishu') {
+        delete config.feishuAttachments;
         delete config.feishuPrivateAccess;
       } else if (!old || previous?.feishuPrivateAccess === 'platform') {
         config.feishuPrivateAccess = 'platform';
@@ -448,7 +457,7 @@ export class Store {
       const groupMention = message.kind === 'group' && message.mentioned;
       if (feishu && (message.kind === 'dm' || groupMention)) {
         this.recordRecentSender(bot, message.senderId, seen, receivedAt - recentSenderAge);
-        if (groupMention && !message.text.trim()) return;
+        if (groupMention && !message.text.trim() && !message.attachments?.length && !message.parentId) return;
       }
       if (groupMention) {
         this.db
@@ -666,6 +675,14 @@ export class Store {
       this.update(job);
     });
   }
+  // Tool calls and progress updates write independently during a running turn.
+  rootFiles(seq: number): SavedAttachment[] {
+    const row = this.db.prepare('SELECT files FROM feishu_root_files WHERE seq=?').get(seq);
+    return row ? JSON.parse(String(row.files)) : [];
+  }
+  saveRootFiles(seq: number, files: SavedAttachment[]) {
+    this.db.prepare('INSERT OR REPLACE INTO feishu_root_files(seq,files) VALUES(?,?)').run(seq, JSON.stringify(files));
+  }
   update(job: Job) {
     return this.db
       .prepare('UPDATE jobs SET data=? WHERE seq=? AND data IS NOT NULL')
@@ -704,6 +721,7 @@ export class Store {
       const completed = this.db
         .prepare('UPDATE jobs SET data=NULL WHERE seq=? AND data IS NOT NULL')
         .run(job.seq);
+      this.db.prepare('DELETE FROM feishu_root_files WHERE seq=?').run(job.seq);
       this.db.prepare('DELETE FROM canceled_turns WHERE seq=?').run(job.seq);
       if (!completed.changes || !outcome) return;
       if (outcome === 'unconfirmed') this.recordIssue(job.bot);

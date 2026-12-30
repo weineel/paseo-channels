@@ -870,6 +870,7 @@ test('settings saves credentials write-only, validates provider options and rout
     await expect(picker(page, '处理提示')).toHaveText('在原消息上回应表情');
     await expect(picker(page, '回应表情')).toHaveText('⌨️ 打字');
     await expect(field('完成后添加 DONE 表情')).toBeChecked();
+    await expect(field('接收图片和文件')).toBeChecked();
     await chooseFromPicker(page, '回应表情', '👌 OK');
     await field('连接名称').fill('飞书测试');
     await field('App ID').fill('test_id');
@@ -1021,6 +1022,9 @@ test('legacy Feishu connections persist independent receipt and completion setti
     const field = (name: string) => page.getByLabel(name, { exact: true });
     await expect(picker(page, '处理提示')).toHaveText('在原消息上回应表情');
     await expect(picker(page, '回应表情')).toHaveText('⌨️ 打字');
+    const attachmentSwitch = field('接收图片和文件');
+    await expect(attachmentSwitch).toBeChecked();
+    await attachmentSwitch.uncheck();
     const completion = field('完成后添加 DONE 表情');
     await expect(completion).toBeVisible();
     await expect(completion).toBeChecked();
@@ -1043,6 +1047,7 @@ test('legacy Feishu connections persist independent receipt and completion setti
       await expect(button('保存连接')).toBeDisabled();
       await expect(picker(page, '处理提示')).toHaveText(label);
       await expect(completion).toBeChecked();
+      await expect(attachmentSwitch).not.toBeChecked();
       if (mode === 'off') await expect(cleanup).toHaveCount(0);
       else await expect(cleanup).not.toBeChecked();
     }

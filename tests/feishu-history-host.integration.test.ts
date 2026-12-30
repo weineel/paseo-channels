@@ -111,9 +111,10 @@ async function verifyHistory(t: TestContext, restart: boolean) {
   const invoke = (method: string, input = {}) => client!.invokePluginRpc(pluginId, `fixture.${method}`, input);
 
   const groupMarker = `GROUP-${randomUUID()}`;
+  const fileMarker = 'FILE-' + randomUUID();
   const topicMarker = `TOPIC-${randomUUID()}`;
   try {
-    await invoke('configure', { projectId, groupMarker, topicMarker, separateThreads: restart });
+    await invoke('configure', { projectId, groupMarker, topicMarker, fileMarker, separateThreads: restart });
   } catch (error) {
     const plugins = await cli('plugin', 'ls', pluginId).then((value) => JSON.parse(value) as Array<{ status: string }>, () => []);
     t.diagnostic(`Fixture plugin status: ${plugins.map(({ status }) => status).join(', ')}`);
@@ -125,8 +126,8 @@ async function verifyHistory(t: TestContext, restart: boolean) {
     for (const { agent } of entries) {
       for (const request of agent.pendingPermissions) {
         if (approved.has(request.id) || request.metadata?.serverName !== 'paseo') continue;
-        const isHistoryTool = request.name === 'paseo.read_feishu_history' ||
-          (request.name === 'CodexMcpElicitation' && /\bread_feishu_history\b/.test(request.description ?? ''));
+        const isHistoryTool = ['paseo.read_feishu_history', 'paseo.read_feishu_root_attachments'].includes(request.name) ||
+          (request.name === 'CodexMcpElicitation' && /\bread_feishu_(history|root_attachments)\b/.test(request.description ?? ''));
         if (!isHistoryTool) continue;
         approved.add(request.id);
         await client!.respondToPermissionAndWait(agent.id, request.id, { behavior: 'allow' });
@@ -139,7 +140,7 @@ async function verifyHistory(t: TestContext, restart: boolean) {
     while (Date.now() < limit) {
       observed = await invoke('observe') as Observation;
       if (observed.answers[id] && observed.pending === 0) return observed;
-      if (id === 'om_group') await approveFixtureHistoryCall();
+      if (id === 'om_group' || id === 'om_file') await approveFixtureHistoryCall();
       await delay(350, undefined, { signal: t.signal });
     }
     const { entries } = await api.agents.list();
@@ -164,6 +165,13 @@ async function verifyHistory(t: TestContext, restart: boolean) {
     assert.equal(JSON.parse(group.toolCalls[0].result!).status, 'ok');
     assert.ok(group.answers.om_group.includes(groupMarker), group.answers.om_group);
     t.diagnostic(`Scoped history calls: 1. Host approvals: ${approved.size}. Turn ID durable at tool entry: ${group.toolCalls[0].turnKnown}.`);
+    await invoke('send', {
+      id: 'om_file', threadId: 'omt_fixture',
+      text: '请用首帖附件工具取得首帖的 report.txt，读取文件，只回复其中的完整标记。',
+    });
+    const file = await observeAnswer('om_file');
+    assert.ok(file.answers.om_file.includes(fileMarker), '首帖文件中的独有标记未返回');
+    assert.deepEqual(file.replies.at(-1), { id: 'om_file', threadId: 'omt_fixture' });
     return;
   }
 

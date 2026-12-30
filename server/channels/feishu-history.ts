@@ -1,5 +1,6 @@
 import type { Client } from '@larksuiteoapi/node-sdk';
-import type { HistoryMessage, HistoryQuery, HistoryResult, Incoming } from '../../shared/channel.ts';
+import type { FeishuAttachment, HistoryMessage, HistoryQuery, HistoryResult, Incoming } from '../../shared/channel.ts';
+import { ActionError } from '../errors.ts';
 import { diagnosticCodes } from './common.ts';
 
 interface Message {
@@ -82,7 +83,18 @@ function inConversation(item: Message, source: Incoming) {
   return source.threadId ? item.thread_id === source.threadId : !topicReply(item);
 }
 
-function postText(body: unknown) {
+export function parseFeishuContent(type: string, content: string, ownMentions: string[] = []) {
+  const body = JSON.parse(content);
+  const attachments: FeishuAttachment[] = [];
+  let text = '';
+  if (type === 'text') text = body.text;
+  if (type === 'post') text = postText(body, attachments, ownMentions);
+  if (type === 'image') attachments.push({ type, key: body.image_key });
+  if (type === 'file') attachments.push({ type, key: body.file_key, name: body.file_name });
+  return { text, attachments };
+}
+
+function postText(body: unknown, attachments?: FeishuAttachment[], ownMentions?: string[]) {
   if (!body || typeof body !== 'object') return '';
   const post = body as { title?: unknown; content?: unknown };
   const content = Array.isArray(post.content) ? post : Object.values(body).find((locale) =>
@@ -91,6 +103,11 @@ function postText(body: unknown) {
   if (!content || !Array.isArray(content.content)) return '';
   const title = typeof content.title === 'string' ? content.title : '';
   const lines = content.content.filter(Array.isArray).map((paragraph) => paragraph.map((node) => {
+    if (node?.tag === 'img' && attachments) {
+      attachments.push({ type: 'image', key: node.image_key });
+      return '[图片' + attachments.length + ']';
+    }
+    if (node?.tag === 'at' && ownMentions?.includes(node.user_id)) return '';
     if (typeof node?.text === 'string') return node.text;
     if (node?.tag === 'at') {
       const name = typeof node.user_name === 'string' ? node.user_name.trim() : '';
@@ -139,6 +156,19 @@ function readMessage(client: Client, signal: AbortSignal, id: string) {
   return request(client, signal, `${messagesUrl}/${encodeURIComponent(id)}`);
 }
 
+export async function readAttachments(client: Client, source: Incoming, id: string) {
+  const result = await readMessage(client, AbortSignal.timeout(requestBudgetMs), id);
+  if ('status' in result) throw new ActionError(result.status === 'permission'
+    ? '没有读取原消息的权限。' : '暂时无法读取原消息，可能已撤回或删除。');
+  const item = result.page.items?.find(row => row.message_id === id);
+  if (!item || item.deleted || !inConversation(item, source) ||
+      (id === source.rootId && topicReply(item)) ||
+      (source.sentAt && (validTimestamp(item.create_time) ?? Infinity) > source.sentAt))
+    throw new ActionError('原消息已撤回或不在当前可读范围内。');
+  if (!['post', 'file', 'image'].includes(item.msg_type ?? '')) return [];
+  return parseFeishuContent(item.msg_type!, item.body?.content ?? '').attachments;
+}
+
 function ascending(messages: HistoryMessage[]) {
   return messages.reverse().sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
 }
@@ -163,6 +193,7 @@ export async function readFeishuHistory(client: Client, source: Incoming, query:
   if (!sentAt) return { messages: [], status: 'unavailable' };
   const replies = new Map<string, HistoryMessage>();
   let root: HistoryMessage | undefined;
+  let rootItem: Message | undefined;
   let pageToken = cursor?.[2];
   let status: HistoryResult['status'] = 'ok';
   let passedTrigger = cursor?.[1] === 'seen';
@@ -191,6 +222,7 @@ export async function readFeishuHistory(client: Client, source: Incoming, query:
         rootId ??= item.root_id;
         if (rootId ? message.id === rootId : !topicReply(item)) {
           root = message;
+          rootItem = item;
           rootId = message.id;
           continue;
         }
@@ -215,12 +247,24 @@ export async function readFeishuHistory(client: Client, source: Incoming, query:
     const result = await readMessage(client, signal, rootId);
     if ('page' in result) {
       const item = result.page.items?.find((candidate) => candidate.message_id === rootId);
-      if (item) root = historyMessage(item, source, sentAt);
+      if (item) {
+        rootItem = item;
+        root = historyMessage(item, source, sentAt);
+      }
     } else if (!replies.size) {
       return { messages: [], status: result.status };
     }
   }
   if (!root && rootId !== source.id) status = 'partial';
   const recent = ascending([...replies.values()]).slice(-previewSize);
-  return { messages: root ? [root, ...recent] : recent, status };
+  const preview: HistoryResult = { messages: root ? [root, ...recent] : recent, status };
+  if (root && rootItem && !topicReply(rootItem) && rootItem.body?.content) {
+    try {
+      const { attachments } = parseFeishuContent(rootItem.msg_type ?? '', rootItem.body.content);
+      if (attachments.length) preview.root = { id: root.id, attachments };
+    } catch {
+      preview.status = 'partial';
+    }
+  }
+  return preview;
 }

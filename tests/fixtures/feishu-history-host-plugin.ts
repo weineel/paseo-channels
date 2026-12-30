@@ -5,12 +5,12 @@ import { z } from 'zod';
 import { Bridge } from '../../server/bridge.ts';
 import { PaseoHost } from '../../server/paseo.ts';
 import { Store } from '../../server/store.ts';
-import { feishuHistoryTool } from '../../server/history-tool.ts';
+import { feishuHistoryTool, feishuRootAttachmentTool } from '../../server/history-tool.ts';
 import type { ChannelAdapter, HistoryQuery, Incoming } from '../../shared/channel.ts';
 
 const configureRpc = defineRpc({
   name: 'fixture.configure',
-  input: z.object({ projectId: z.string(), groupMarker: z.string(), topicMarker: z.string(), separateThreads: z.boolean() }),
+  input: z.object({ projectId: z.string(), groupMarker: z.string(), topicMarker: z.string(), fileMarker: z.string(), separateThreads: z.boolean() }),
   output: z.object({}),
 });
 const sendRpc = defineRpc({
@@ -40,17 +40,24 @@ export default function contribute(server: PluginServerContext) {
   const toolCalls: Array<{ turnKnown: boolean; result?: string }> = [];
   let configured: z.output<typeof configureRpc.input> | undefined;
   let receive: ((message: Incoming) => Promise<void>) | undefined;
+  const root = { id: 'om_topic_root', attachments: [{ type: 'file' as const, key: 'fixture_key', name: 'report.txt' }] };
   const adapter: ChannelAdapter = {
     create(_credentials, onReceive, status) {
       receive = onReceive;
       return {
         async start() { status('online'); },
         async stop() {},
+        async readAttachments() { return root.attachments; },
+        async downloadAttachment(id, file) {
+          if (!configured || id !== root.id || file.key !== 'fixture_key') throw new Error('unexpected attachment');
+          return { fileName: 'report.txt', mimeType: 'text/plain', bytes: Buffer.from(configured.fileMarker) };
+        },
         async readHistory(message: Incoming, query?: HistoryQuery) {
           reads.push({ id: message.id, chatId: message.chatId, threadId: message.threadId, preview: query?.preview === true });
           if (!configured) return { status: 'ok', messages: [] };
           return {
             status: 'ok',
+            root: message.threadId ? root : undefined,
             messages: [{
               id: message.threadId ? 'om_topic_root' : 'om_group_previous',
               text: `标记 ${message.threadId ? configured.topicMarker : configured.groupMarker}`,
@@ -70,7 +77,7 @@ export default function contribute(server: PluginServerContext) {
   const historyTool = feishuHistoryTool(bridge);
   const removeOpenHook = server.addHook('agent.open.before', async ({ request }) => {
     if (request.purpose === 'interactive' && !request.background) {
-      return { ...request, tools: [...request.tools, {
+      return { ...request, tools: [...request.tools, feishuRootAttachmentTool(bridge), {
         ...historyTool,
         async execute(input, context) {
           const { requestKey } = input as { requestKey: string };

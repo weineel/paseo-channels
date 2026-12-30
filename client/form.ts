@@ -70,6 +70,7 @@ function normalizeConnectionFields(value: Connection): Connection {
           receiptEmoji: value.receiptEmoji,
           removeStartReceipt: value.removeStartReceipt,
           completionReaction: value.completionReaction,
+          feishuAttachments: value.feishuAttachments ?? true,
           feishuPrivateAccess: value.feishuPrivateAccess,
         }
       : {}),
