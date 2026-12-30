@@ -362,3 +362,43 @@ test('DingTalk isolates two Stream robots in one group through admission, replay
     'ding-B B-second agent-B/second',
   ]);
 });
+
+test('钉钉 Stream 只接收获准触发的图文、单图和文件，用下载码换取临时地址', async t => {
+  const socket = new StreamSocket();
+  const messages: Incoming[] = [];
+  const url = 'https://down.dingtalk.com/media/report?signature=private';
+  let exchanged = 0;
+  const transport = dingtalkAdapter(async (target, init) => {
+    const path = new URL(String(target)).pathname;
+    if (path.endsWith('/open')) return Response.json({ endpoint: 'wss://example.invalid', ticket: 'ticket' });
+    if (path.endsWith('accessToken')) return Response.json({ accessToken: 'secret', expireIn: 3600 });
+    const token = new Headers(init?.headers).get('x-acs-dingtalk-access-token');
+    if (path === '/v1.0/robot/messageFiles/download') {
+      assert.equal(token, 'secret');
+      assert.deepEqual(JSON.parse(String(init?.body)), { robotCode: 'bot', downloadCode: 'doc' });
+      return Response.json({ downloadUrl: exchanged++ ? 'https://127.0.0.1/' : url });
+    }
+    assert.equal(target, url);
+    assert.equal(token, null);
+    return new Response('report');
+  }, () => socket).create({ clientId: 'bot', clientSecret: 'fixture' },
+    async message => { messages.push(message); }, () => {});
+  t.after(() => transport.stop());
+  await transport.start();
+  const topic = '/v1.0/im/bot/messages/get';
+  const group = { conversationId: 'g', conversationType: '2', senderStaffId: 'u' };
+  const post = { ...group, msgId: 'a', msgtype: 'richText', content: { richText: [
+    { text: '比较' }, { type: 'picture', downloadCode: 'a' }, { text: '和' }, { type: 'picture', downloadCode: 'b' },
+  ] } };
+  socket.push(topic, '1', post);
+  socket.push(topic, '2', { ...post, isInAtList: true });
+  socket.push(topic, '3', { ...group, msgId: 'b', msgtype: 'picture', conversationType: '1', content: { downloadCode: 'pic' } });
+  socket.push(topic, '4', { ...group, msgId: 'c', msgtype: 'file', isInAtList: true, content: { downloadCode: 'doc', fileName: 'log.txt' } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(messages.map(m => m.text), ['比较[图片1]和[图片2]', '', '']);
+  assert.deepEqual(messages.flatMap(m => m.attachments?.map(f => f.key)), ['a', 'b', 'pic', 'doc']);
+  assert.equal(exchanged, 0);
+  const file = messages[2].attachments![0];
+  assert.equal((await transport.downloadAttachment!('c', file)).fileName, 'log.txt');
+  await assert.rejects(transport.downloadAttachment!('c', file), /下载地址无效/);
+});

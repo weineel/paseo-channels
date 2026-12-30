@@ -8,7 +8,7 @@ import type { TestContext } from 'node:test';
 import { Bridge } from '../server/bridge.ts';
 import type { RunOptions } from '../server/paseo.ts';
 import { Store } from '../server/store.ts';
-import type { AttachmentContent, FeishuAttachment, HistoryQuery, Incoming } from '../shared/channel.ts';
+import type { Channel, AttachmentContent, MessageAttachment, HistoryQuery, Incoming } from '../shared/channel.ts';
 
 async function setup(
   t: TestContext,
@@ -16,6 +16,7 @@ async function setup(
   enabled = true,
   sizes: Record<string, number> = {},
   onDownload?: (store: Store) => void,
+  channel: Channel = 'feishu',
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'paseo-channel-history-'));
   const store = new Store(dir);
@@ -27,7 +28,7 @@ async function setup(
   const runs: string[] = [];
   const resolved: string[] = [];
   let accept!: (message: Incoming) => Promise<void>;
-  const rootFiles: FeishuAttachment[] = [{ type: 'file', key: 'om_root_key', name: '预算.xlsx' }];
+  const rootFiles: MessageAttachment[] = [{ type: 'file', key: 'om_root_key', name: '预算.xlsx' }];
   const adapter = {
     create(_credentials: unknown, receive: typeof accept, status: (value: 'online') => void) {
       accept = receive;
@@ -35,11 +36,11 @@ async function setup(
         async start() { status('online'); },
         async stop() {},
         async reply(_message: Incoming, text: string) { replies.push(text); },
-        async readAttachments(_message: Incoming, id: string): Promise<FeishuAttachment[]> {
+        async readAttachments(_message: Incoming, id: string): Promise<MessageAttachment[]> {
           if (id === 'om_root') return rootFiles;
           return [{ type: 'file', key: id + '_key', name: '预算.xlsx' }];
         },
-        async downloadAttachment(id: string, file: FeishuAttachment) {
+        async downloadAttachment(id: string, file: MessageAttachment) {
           onDownload?.(store);
           downloads.push(id + '/' + file.key);
           if (file.key === 'failed') throw new Error('private-resource-key');
@@ -85,11 +86,12 @@ async function setup(
     await rm(dir, { recursive: true, force: true });
   });
   store.save({
-    id: 'bot', channel: 'feishu', name: '机器人', enabled: true,
+    id: 'bot', channel, name: '机器人', enabled: true,
     groups: [{ chatId: 'group', members: [], separateThreads: false }], dmOverrides: [],
     route: { kind: 'workspace', workspaceId: 'workspace', launch: { kind: 'profile', profileId: 'profile' } },
-    progressEnabled: false, feishuAttachments: enabled,
-  }, { appId: 'cli_fixture', appSecret: 'fixture' });
+    progressEnabled: false, receiveAttachments: enabled,
+  }, channel === 'feishu' ? { appId: 'cli_fixture', appSecret: 'fixture' }
+    : channel === 'dingtalk' ? { clientId: 'robot', clientSecret: 'secret' } : { token: 'fixture' });
   store.accept('bot', {
     id: 'pair', kind: 'dm', chatId: 'private', senderId: 'owner', mentioned: false, text: store.pair('bot').code,
   });
@@ -147,6 +149,30 @@ test('私聊仅在原回合按需读取，续页令牌限于本轮已读取的�
 
 const image = { type: 'image' as const, key: 'img_1' };
 const dm: Incoming = { ...request, kind: 'dm', chatId: 'private', mentioned: false };
+
+test('其他渠道只向获准的回合传递随消息附件，不带入飞书历史', async t => {
+  for (const channel of ['discord', 'dingtalk', 'telegram'] as const) {
+    const app = await setup(t, async (_bridge, _key, text, options) => {
+      assert.equal(text, '请继续');
+      assert.deepEqual(options?.files?.map(f => f.role), ['image', undefined]);
+    }, true, {}, undefined, channel);
+    const message = { ...dm, attachments: [image, { type: 'file' as const, key: 'log', name: 'log.txt' }] };
+    await app.accept({ ...message, senderId: 'other', id: 'denied' });
+    await app.accept(message);
+    await app.delivered();
+    assert.deepEqual(app.uploads, ['image.png', 'log.txt']);
+    assert.deepEqual(app.runs, ['请继续']);
+    assert.deepEqual(app.reads, []);
+
+    app.store.save({ ...app.store.list()[0], receiveAttachments: false });
+    app.replies.length = 0;
+    await app.accept({ ...message, id: 'disabled', text: '' });
+    await app.delivered();
+    assert.deepEqual(app.downloads, ['om_request/img_1', 'om_request/log']);
+    assert.match(app.replies[0], /未启用/);
+    assert.deepEqual(app.runs, ['请继续']);
+  }
+});
 
 test('本条图片与直接引用文件同轮派发且保留视觉角色', async t => {
   const app = await setup(t, async (_bridge, _key, text, options) => {
@@ -279,7 +305,7 @@ test('首帖工具缺少一张图时，对模型和用户都说明缺失项', as
 
 test('下载图文期间关闭接收，停止取件且仍回答独立文字', async t => {
   const app = await setup(t, async () => {}, true, {}, store => {
-    store.save({ ...store.list()[0], feishuAttachments: false });
+    store.save({ ...store.list()[0], receiveAttachments: false });
   });
   await app.accept({ ...dm, attachments: [image, { ...image, key: 'second' }] });
   await app.delivered();

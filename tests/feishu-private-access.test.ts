@@ -267,12 +267,26 @@ test('飞书附件默认开启，保存关闭后重新打开仍关闭', async (t
   const { dir, store } = openStore(t);
   store.save(connection, credentials, null);
   const bot = store.list()[0];
-  assert.equal(normalizeConnection(bot).feishuAttachments, true);
-  store.save(normalizeConnection({ ...bot, feishuAttachments: false }), undefined, bot.revision);
+  assert.equal(normalizeConnection(bot).receiveAttachments, true);
+  store.save(normalizeConnection({ ...bot, receiveAttachments: false }), undefined, bot.revision);
   const reopened = new Store(dir);
   try {
-    assert.equal(reopened.list()[0].feishuAttachments, false);
+    assert.equal(reopened.list()[0].receiveAttachments, false);
   } finally {
     reopened.close();
   }
+});
+
+test('旧版飞书连接关闭过附件时，升级后开关与实际取件仍关闭', t => {
+  const { dir, store } = openStore(t);
+  store.save(connection, credentials, null);
+  const fixture = new DatabaseSync(join(dir, 'channel.sqlite'));
+  try {
+    fixture.prepare('UPDATE bots SET spec=? WHERE id=?')
+      .run(JSON.stringify({ ...connection, feishuAttachments: false }), connection.id);
+  } finally {
+    fixture.close();
+  }
+  assert.equal(store.list()[0].receiveAttachments, false);
+  assert.equal(store.attachmentsEnabled(connection.id), false);
 });

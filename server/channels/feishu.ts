@@ -2,9 +2,9 @@ import { downloadAttachment } from './feishu-download.ts';
 import { ReactionRejectedError } from '../errors.ts';
 import { loadSdk } from './sdk.ts';
 import type { Client, HttpInstance, WSClient } from '@larksuiteoapi/node-sdk';
-import { maxProgressSources, type ChannelAdapter, type FeishuAttachment, type Incoming, type ProgressToolCall, type ProgressView } from '../../shared/channel.ts';
+import { maxProgressSources, type ChannelAdapter, type MessageAttachment, type Incoming, type ProgressToolCall, type ProgressView } from '../../shared/channel.ts';
 import type { ConnectionError } from '../../shared/model.ts';
-import { trustedAvatarUrl } from './avatar.ts';
+import { trustedMediaUrl } from './avatar.ts';
 import { credential, diagnosticCodes, replyBatch, replyKey, textChunks } from './common.ts';
 import { parseFeishuContent, readAttachments, readFeishuHistory } from './feishu-history.ts';
 
@@ -56,7 +56,7 @@ export function feishuMessage({ sender, message }: FeishuEvent, ownId: string): 
   const mentioned = mentions.some((entry) => entry.id?.open_id === ownId);
   if (message.chat_type === 'group' && !mentioned) return null;
   let text: string;
-  let attachments: FeishuAttachment[];
+  let attachments: MessageAttachment[];
   try {
     const ownMentions = mentions.filter(m => m.id?.open_id === ownId).map(m => m.key);
     ({ text, attachments } = parseFeishuContent(message.message_type, message.content, [ownId, ...ownMentions]));
@@ -271,7 +271,7 @@ type BotInfo = { code: number; bot?: { open_id?: string; avatar_url?: string | n
 
 function botAvatar(info: BotInfo) {
   const avatar = info.bot?.avatar_url;
-  return avatar === null || avatar === '' ? null : trustedAvatarUrl(avatar, ['.feishucdn.com']);
+  return avatar === null || avatar === '' ? null : trustedMediaUrl(avatar, ['.feishucdn.com']);
 }
 
 async function requestName(client: Client, url: string, onSettled?: () => void): Promise<string | undefined> {

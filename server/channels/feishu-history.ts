@@ -1,5 +1,5 @@
 import type { Client } from '@larksuiteoapi/node-sdk';
-import type { FeishuAttachment, HistoryMessage, HistoryQuery, HistoryResult, Incoming } from '../../shared/channel.ts';
+import type { MessageAttachment, HistoryMessage, HistoryQuery, HistoryResult, Incoming } from '../../shared/channel.ts';
 import { ActionError } from '../errors.ts';
 import { diagnosticCodes } from './common.ts';
 
@@ -85,7 +85,7 @@ function inConversation(item: Message, source: Incoming) {
 
 export function parseFeishuContent(type: string, content: string, ownMentions: string[] = []) {
   const body = JSON.parse(content);
-  const attachments: FeishuAttachment[] = [];
+  const attachments: MessageAttachment[] = [];
   let text = '';
   if (type === 'text') text = body.text;
   if (type === 'post') text = postText(body, attachments, ownMentions);
@@ -94,7 +94,7 @@ export function parseFeishuContent(type: string, content: string, ownMentions: s
   return { text, attachments };
 }
 
-function postText(body: unknown, attachments?: FeishuAttachment[], ownMentions?: string[]) {
+function postText(body: unknown, attachments?: MessageAttachment[], ownMentions?: string[]) {
   if (!body || typeof body !== 'object') return '';
   const post = body as { title?: unknown; content?: unknown };
   const content = Array.isArray(post.content) ? post : Object.values(body).find((locale) =>

@@ -1,10 +1,10 @@
 import { ActionError, PaseoUnavailableError } from './errors.ts';
-import type { AttachmentContent, FeishuAttachment, Transport } from '../shared/channel.ts';
+import type { AttachmentContent, MessageAttachment, Transport } from '../shared/channel.ts';
 import type { PaseoHost, UploadedFile } from './paseo.ts';
 
-export const attachmentsDisabled = '此飞书连接未启用「接收图片和文件」。';
+export const attachmentsDisabled = '此连接未启用「接收图片和文件」。';
 export type AttachmentHost = Partial<Pick<PaseoHost, 'uploadAttachment'>>;
-export interface AttachmentRef extends FeishuAttachment {
+export interface AttachmentRef extends MessageAttachment {
   messageId: string;
   label: string;
 }

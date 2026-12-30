@@ -1,6 +1,8 @@
 import { clearTimeout, setTimeout } from 'node:timers';
-import type { ChannelAdapter, Incoming, ProgressView } from '../../shared/channel.ts';
-import { downloadAvatar, trustedAvatarUrl } from './avatar.ts';
+import type { ChannelAdapter, Incoming, MessageAttachment, ProgressView } from '../../shared/channel.ts';
+import { fetchAttachment } from './attachment-download.ts';
+import { ActionError } from '../errors.ts';
+import { downloadAvatar, trustedMediaUrl } from './avatar.ts';
 import { credential, diagnosticCodes, digest, textChunks } from './common.ts';
 
 const base = 'https://api.dingtalk.com/v1.0';
@@ -9,6 +11,11 @@ interface RobotFrame {
   msgId: string;
   msgtype: string;
   text?: { content?: string };
+  content?: {
+    downloadCode?: string;
+    fileName?: string;
+    richText?: { text?: string; type?: string; downloadCode?: string }[];
+  };
   conversationId: string;
   conversationType: string;
   conversationTitle?: string;
@@ -61,12 +68,10 @@ function normalize(frame: RobotFrame, clientId: string): Incoming | null {
     !frame.msgId ||
     !frame.conversationId ||
     !senderId ||
-    frame.msgtype !== 'text' ||
     !['1', '2'].includes(frame.conversationType) ||
     (frame.chatbotUserId && frame.senderId === frame.chatbotUserId)
   )
     return null;
-  const text = frame.text?.content?.trim();
   const group = frame.conversationType === '2';
   const mentioned =
     frame.isInAtList === true ||
@@ -74,7 +79,31 @@ function normalize(frame: RobotFrame, clientId: string): Incoming | null {
       (user) =>
         !!user.dingtalkId && (user.dingtalkId === frame.chatbotUserId || user.dingtalkId === clientId),
     );
-  if (!text || (group && !mentioned)) return null;
+  if (group && !mentioned) return null;
+  const attachments: MessageAttachment[] = [];
+  const content = frame.content;
+  let text = '';
+  if (frame.msgtype === 'text') text = frame.text?.content?.trim() ?? '';
+  if (frame.msgtype === 'picture' || frame.msgtype === 'file') {
+    attachments.push({ type: frame.msgtype === 'picture' ? 'image' : 'file',
+      key: content?.downloadCode ?? '', name: content?.fileName });
+  }
+  if (frame.msgtype === 'richText' && Array.isArray(content?.richText)) {
+    let hasText = false;
+    for (const part of content.richText) {
+      if (part.type === 'picture' || part.downloadCode) {
+        const key = part.downloadCode ?? '';
+        const index = attachments.findIndex(file => file.key === key);
+        const number = index < 0 ? attachments.push({ type: 'image', key }) : index + 1;
+        text += '[图片' + number + ']';
+      } else if (typeof part.text === 'string') {
+        if (part.text.trim()) hasText = true;
+        text += part.text;
+      }
+    }
+    text = hasText ? text.trim() : '';
+  }
+  if (!text && !attachments.length) return null;
   return {
     id: frame.msgId,
     chatId: frame.conversationId,
@@ -82,6 +111,7 @@ function normalize(frame: RobotFrame, clientId: string): Incoming | null {
     kind: group ? 'group' : 'dm',
     mentioned,
     text,
+    ...(attachments.length && { attachments }),
     chatName: group ? frame.conversationTitle : frame.senderNick,
     replyData: {
       robotCode: frame.robotCode || clientId,
@@ -256,6 +286,14 @@ export function dingtalkAdapter(
           clearTimeout(retry);
           socket?.close();
         },
+        async downloadAttachment(_id, file) {
+          if (!file.key) throw new ActionError('缺少钉钉附件下载码，请重新发送。');
+          const { downloadUrl } = await request<{ downloadUrl: string }>(
+            base + '/robot/messageFiles/download', { robotCode: clientId, downloadCode: file.key }, await robotToken(),
+          );
+          const url = trustedMediaUrl(downloadUrl, ['.dingtalk.com', '.alicdn.com']);
+          return fetchAttachment(fetcher, url, file, abort.signal);
+        },
         async avatar(group) {
           if (!group?.chatId || abort.signal.aborted) return;
           const result = await request<{ chatbotInstanceVOList?: { robotCode: string; downloadIconURL?: string | null }[] }>(
@@ -265,7 +303,7 @@ export function dingtalkAdapter(
           const ownBot = result?.chatbotInstanceVOList?.find((bot) => bot.robotCode === robotCode);
           const avatar = ownBot?.downloadIconURL;
           if (avatar === null || avatar === '') return null;
-          const url = trustedAvatarUrl(avatar, ['static.dingtalk.com', 'down.dingtalk.com', 'img.alicdn.com']);
+          const url = trustedMediaUrl(avatar, ['static.dingtalk.com', 'down.dingtalk.com', 'img.alicdn.com']);
           if (url) return downloadAvatar(fetcher, url, abort.signal);
         },
         async startProgress(message, view, cardTemplateId) {

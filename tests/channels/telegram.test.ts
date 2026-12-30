@@ -408,3 +408,74 @@ test('Telegram isolates two getUpdates streams in one forum and replies with eac
     'botB 8 12 agent-B/second',
   ]);
 });
+
+const forum = { from: { id: 8 }, chat: { id: -90, type: 'supergroup' }, message_thread_id: 6 };
+const caption = { caption: '@my_bot 分析', caption_entities: [{ type: 'mention', offset: 0, length: 7 }] };
+
+async function pollFiles(batches: object[][], download?: typeof fetch) {
+  const messages: Incoming[] = [];
+  let confirm!: () => void;
+  const done = new Promise<void>(resolve => { confirm = resolve; });
+  const last = batches.at(-1)!.length;
+  const transport = telegramAdapter(async (url, init) => {
+    const ok = (result: unknown) => Response.json({ ok: true, result });
+    if (String(url).endsWith('getMe')) return ok({ id: 1, username: 'my_bot' });
+    if (!String(url).endsWith('getUpdates')) return download!(url, init);
+    const { offset } = JSON.parse(String(init?.body));
+    if (offset === last + 1) confirm();
+    if (offset === 0 && batches.length)
+      return ok(batches.shift()!.map((message, i) => ({ update_id: i + 1, message })));
+    return new Promise((_resolve, reject) => init?.signal?.addEventListener('abort', () => reject(Error('stopped'))));
+  }).create({ token: 'private' }, async message => { messages.push(message); }, () => {});
+  await transport.start();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([done, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error('未确认全部更新')), 3000);
+    })]);
+  } catch (error) {
+    await transport.stop();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+  return { messages, transport };
+}
+
+test('Telegram 论坛从说明中识别 @，选取最大照片，私聊文档下载时校验路径', async t => {
+  const photo = [{ file_id: 'large', width: 800, height: 600 }, { file_id: 'small', width: 80, height: 60 }];
+  const { messages, transport } = await pollFiles([[
+    { ...forum, message_id: 1, photo },
+    { ...forum, message_id: 2, photo, ...caption },
+    { from: { id: 8 }, chat: { id: 8, type: 'private' }, message_id: 3,
+      document: { file_id: 'report', file_name: 'report.txt' } },
+  ]], async (url, init) => {
+    if (String(url).endsWith('getFile')) {
+      const { file_id } = JSON.parse(String(init?.body));
+      return Response.json({ ok: true, result: { file_path: file_id === 'report' ? 'documents/file.txt' : '../unsafe' } });
+    }
+    assert.equal(url, 'https://api.telegram.org/file/botprivate/documents/file.txt');
+    return new Response('text');
+  });
+  t.after(() => transport.stop());
+  assert.deepEqual(messages.map(m => [m.text, m.attachments?.[0].key]), [['分析', 'large'], ['', 'report']]);
+  const [picture, doc] = messages;
+  assert.equal(picture.threadId, '6');
+  assert.equal((await transport.downloadAttachment!(doc.id, doc.attachments![0])).fileName, 'report.txt');
+  await assert.rejects(transport.downloadAttachment!(picture.id, picture.attachments![0]), /下载地址无效/);
+});
+
+test('Telegram 跨轮询相册在确认前合并，只有同一发送者同一话题的照片共用 @', async t => {
+  const part = (id: number) => ({ ...forum, message_id: id, media_group_id: 'album',
+    photo: [{ file_id: 'img' + id, width: 320, height: 240 }] });
+  const first = { ...part(1), ...caption };
+  const { messages, transport } = await pollFiles([[first], [
+    first, { ...part(2), from: { id: 9 } }, { ...part(3), message_thread_id: 7 },
+    part(4), { ...part(5), chat: { id: -91, type: 'group' } },
+    { ...forum, message_id: 6, text: '@my_bot 独立', entities: caption.caption_entities },
+  ]]);
+  t.after(() => transport.stop());
+  assert.deepEqual(messages.map(m => [m.id, m.text]), [['-90:1', '分析'], ['-90:6', '独立']]);
+  assert.deepEqual(messages[0].attachments?.map(f => f.key), ['img1', 'img4']);
+  assert.equal(messages[0].replyData?.messageId, '1');
+});

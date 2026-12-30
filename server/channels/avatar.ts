@@ -1,6 +1,6 @@
 export const maxAvatarBytes = 256 * 1024;
 
-export function trustedAvatarUrl(value: unknown, hosts: readonly string[]) {
+export function trustedMediaUrl(value: unknown, hosts: readonly string[]) {
   const url = typeof value === 'string' && value.length <= 4096 ? URL.parse(value) : null;
   if (!url || url.protocol !== 'https:' || url.port || url.username || url.password) return;
   if (!hosts.some((host) => host.startsWith('.') ? url.hostname.endsWith(host) : url.hostname === host)) return;

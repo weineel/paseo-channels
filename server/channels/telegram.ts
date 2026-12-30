@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import type { ChannelAdapter, Incoming, ProgressView } from '../../shared/channel.ts';
+import type { ChannelAdapter, Incoming, MessageAttachment, ProgressView } from '../../shared/channel.ts';
+import { attachmentType, fetchAttachment } from './attachment-download.ts';
 import { downloadAvatar, maxAvatarBytes } from './avatar.ts';
 import { credential, diagnosticCodes, textChunks } from './common.ts';
 
@@ -12,21 +13,33 @@ interface BotUser {
 interface TelegramMessage {
   message_id: number;
   message_thread_id?: number;
+  media_group_id?: string;
   from?: BotUser;
   sender_chat?: unknown;
   chat: { id: number; type: string; title?: string };
   text?: string;
+  photo?: { file_id: string; width: number; height: number }[];
+  document?: { file_id: string; file_name?: string; mime_type?: string };
+  caption?: string;
+  caption_entities?: TelegramMessage['entities'];
   entities?: { type: string; offset: number; length: number; user?: BotUser }[];
 }
 
 function normalize(message: TelegramMessage, bot: BotUser): Incoming | null {
-  if (!message.text || !message.from || message.from.is_bot || message.sender_chat) return null;
+  if (!message.from || message.from.is_bot || message.sender_chat) return null;
   const dm = message.chat.type === 'private';
   if (!dm && !['group', 'supergroup'].includes(message.chat.type)) return null;
-  let text = message.text;
+  const photo = message.photo?.reduce((best, item) =>
+    item.width * item.height > best.width * best.height ? item : best, message.photo[0]);
+  const doc = message.document;
+  let file: MessageAttachment | undefined;
+  if (photo) file = { type: 'image', key: photo.file_id };
+  else if (doc) file = { type: attachmentType(doc.mime_type, doc.file_name), key: doc.file_id, name: doc.file_name };
+  let text = (file ? message.caption : message.text) ?? '';
+  const entities = file ? message.caption_entities : message.entities;
   let mentioned = false;
   // Telegram indexes entities in UTF-16 code units. Remove from right to left.
-  for (const entity of [...(message.entities ?? [])].sort((a, b) => b.offset - a.offset)) {
+  for (const entity of [...(entities ?? [])].sort((a, b) => b.offset - a.offset)) {
     const token = text.slice(entity.offset, entity.offset + entity.length);
     const ownMention =
       entity.type === 'mention' &&
@@ -38,7 +51,7 @@ function normalize(message: TelegramMessage, bot: BotUser): Incoming | null {
     }
   }
   text = text.trim();
-  if ((!dm && !mentioned) || !text) return null;
+  if (!text && !file) return null;
   return {
     id: `${message.chat.id}:${message.message_id}`,
     senderId: String(message.from.id),
@@ -46,10 +59,36 @@ function normalize(message: TelegramMessage, bot: BotUser): Incoming | null {
     kind: dm ? 'dm' : 'group',
     mentioned,
     text,
+    ...(file && { attachments: [file] }),
     chatName: dm ? message.from.first_name : message.chat.title,
     threadId: message.message_thread_id == null ? undefined : String(message.message_thread_id),
     replyData: { messageId: String(message.message_id) },
   };
+}
+
+type Update = { update_id: number; message?: TelegramMessage };
+
+function incomingMessages(updates: Update[], bot: BotUser) {
+  const messages: Incoming[] = [];
+  const albums = new Map<string, Incoming>();
+  for (const { message } of updates) {
+    if (!message) continue;
+    const incoming = normalize(message, bot);
+    if (!incoming) continue;
+    if (message.media_group_id && incoming.attachments) {
+      const key = JSON.stringify([incoming.chatId, incoming.threadId, incoming.senderId, message.media_group_id]);
+      const first = albums.get(key);
+      if (first) {
+        first.mentioned ||= incoming.mentioned;
+        first.text = [first.text, incoming.text].filter(Boolean).join('\n');
+        first.attachments!.push(...incoming.attachments);
+        continue;
+      }
+      albums.set(key, incoming);
+    }
+    messages.push(incoming);
+  }
+  return messages.filter(message => message.kind === 'dm' || message.mentioned);
 }
 
 function botApi(fetcher: typeof fetch, token: string, signal: AbortSignal) {
@@ -132,27 +171,40 @@ export function telegramAdapter(fetcher: typeof fetch = fetch): ChannelAdapter {
       let botId: number | undefined;
       const api = botApi(fetcher, token, signal);
 
+      async function fileUrl(id: string, maxBytes?: number) {
+        const file = await api<{ file_path?: string; file_size?: number }>('getFile', { file_id: id }, 5000);
+        if (typeof file?.file_path !== 'string' || (maxBytes && (file.file_size ?? 0) > maxBytes)) return;
+        if (!file.file_path.split('/').every(segment => /^[a-z0-9_][a-z0-9_.-]*$/i.test(segment))) return;
+        const url = new URL('https://api.telegram.org');
+        url.pathname = `/file/bot${token}/${file.file_path}`;
+        return url.href;
+      }
+
       async function updates(bot: BotUser) {
         let offset = 0;
         let backoff = 1000;
         while (!signal.aborted) {
           let stage: 'polling' | 'messages' = 'polling';
           try {
-            const result = await api<{ update_id: number; message?: TelegramMessage }[]>('getUpdates', {
-              offset,
-              timeout: 25,
-              allowed_updates: ['message'],
+            const pollUpdates = (timeout: number) => api<Update[]>('getUpdates', {
+              offset, timeout, allowed_updates: ['message'],
             });
+            let result = await pollUpdates(25);
+            if (result.some(update => update.message?.media_group_id)) {
+              // shortcut: Telegram has no album-end event. Use durable buffering if late parts routinely split albums.
+              await delay(800, undefined, { signal });
+              const batch = await pollUpdates(0);
+              if (batch.length > result.length) result = batch;
+            }
             if (signal.aborted) return;
             status('online');
             backoff = 1000;
             stage = 'messages';
-            for (const update of result) {
+            for (const incoming of incomingMessages(result, bot)) {
               if (signal.aborted) return;
-              const incoming = update.message && normalize(update.message, bot);
-              if (incoming) await receive(incoming);
-              offset = update.update_id + 1;
+              await receive(incoming);
             }
+            if (result.length) offset = result[result.length - 1].update_id + 1;
           } catch (error) {
             if (signal.aborted) return;
             status('error', { stage, codes: diagnosticCodes(error) });
@@ -191,12 +243,11 @@ export function telegramAdapter(fetcher: typeof fetch = fetch): ChannelAdapter {
             typeof file_id === 'string' && file_id && (file_size === undefined || file_size <= maxAvatarBytes),
           );
           if (!photo) return;
-          const file = await api<{ file_path?: string; file_size?: number }>('getFile', { file_id: photo.file_id }, 5000);
-          if (typeof file?.file_path !== 'string' || (file.file_size ?? 0) > maxAvatarBytes) return;
-          if (!file.file_path.split('/').every((segment) => /^[a-z0-9_][a-z0-9_.-]*$/i.test(segment))) return;
-          const url = new URL('https://api.telegram.org');
-          url.pathname = `/file/bot${token}/${file.file_path}`;
-          return downloadAvatar(fetcher, url.href, signal);
+          const url = await fileUrl(photo.file_id, maxAvatarBytes);
+          if (url) return downloadAvatar(fetcher, url, signal);
+        },
+        async downloadAttachment(_id, file) {
+          return fetchAttachment(fetcher, await fileUrl(file.key), file, signal);
         },
         async typing(message) {
           await api('sendChatAction', { ...topicTarget(message), action: 'typing' }, 4000);

@@ -594,7 +594,7 @@ export class Bridge {
     if (job.started || job.files || (!attachments?.length && !parentId)) return;
     const check = () => {
       this.assertCurrent(job);
-      if (this.live.get(job.bot)?.transport !== transport) throw new Error('飞书连接已更新。');
+      if (this.live.get(job.bot)?.transport !== transport) throw new Error('机器人连接已更新。');
     };
     const refs = (attachments ?? []).map((file, i) => ({ ...file, messageId: id, label: '附件' + (i + 1) }));
     const notices: string[] = [];
@@ -687,10 +687,8 @@ export class Bridge {
       let result;
       let needsRouteReview = false;
       try {
-        if (settings.channel === 'feishu') {
-          await this.prepareFeishuHistory(job, agent, transport);
-          await this.prepareAttachments(job, agent, transport);
-        }
+        if (settings.channel === 'feishu') await this.prepareFeishuHistory(job, agent, transport);
+        await this.prepareAttachments(job, agent, transport);
         const options: RunOptions = {
           historyContext: [
             job.history?.context,

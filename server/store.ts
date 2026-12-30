@@ -115,6 +115,13 @@ function destination(config: Connection, owner: string | null, msg: Incoming) {
   };
 }
 
+function storedConnection(spec: string) {
+  const raw = JSON.parse(spec);
+  if (raw.channel === 'feishu' && raw.receiveAttachments === undefined && raw.feishuAttachments !== undefined)
+    raw.receiveAttachments = raw.feishuAttachments;
+  return connection.parse(raw);
+}
+
 export class Store {
   private db: DatabaseSync;
   constructor(dir: string) {
@@ -197,7 +204,7 @@ export class Store {
         )
         .all(hostFailureThreshold) as unknown as BotRow[]
     ).map((row) => {
-      const spec = connection.parse(JSON.parse(row.spec));
+      const spec = storedConnection(row.spec);
       return {
         ...spec,
         revision: row.revision,
@@ -232,15 +239,13 @@ export class Store {
   }
   attachmentsEnabled(id: string) {
     const row = this.row(id);
-    return !!row && connection.parse(JSON.parse(row.spec)).feishuAttachments !== false;
+    return !!row && storedConnection(row.spec).receiveAttachments !== false;
   }
   receiptSettings(id: string) {
     const row = this.row(id);
     if (row) {
       const { channel, receiptFeedback, receiptEmoji, completionReaction, removeStartReceipt,
-        progressEnabled, answerPlacement, progressDetail, cardTemplateId } = connection.parse(
-        JSON.parse(row.spec),
-      );
+        progressEnabled, answerPlacement, progressDetail, cardTemplateId } = storedConnection(row.spec);
       return { channel, receiptFeedback, receiptEmoji, completionReaction, removeStartReceipt,
         progressEnabled, answerPlacement, progressDetail, cardTemplateId };
     }
@@ -288,11 +293,10 @@ export class Store {
       const old = this.row(config.id);
       if (expectedRevision !== undefined && (old?.revision ?? null) !== expectedRevision)
         throw new Error('连接已更新，请刷新后再修改。');
-      const previous = old ? connection.parse(JSON.parse(old.spec)) : undefined;
+      const previous = old ? storedConnection(old.spec) : undefined;
       if (previous && previous.channel !== config.channel)
         throw new Error('已有连接的渠道不能更改。');
       if (config.channel !== 'feishu') {
-        delete config.feishuAttachments;
         delete config.feishuPrivateAccess;
       } else if (!old || previous?.feishuPrivateAccess === 'platform') {
         config.feishuPrivateAccess = 'platform';
@@ -399,7 +403,7 @@ export class Store {
   }
   recentSenders(bot: string): { senderId: string; seenAt: number }[] {
     const row = this.row(bot);
-    if (!row?.owner || connection.parse(JSON.parse(row.spec)).channel !== 'feishu') return [];
+    if (!row?.owner || storedConnection(row.spec).channel !== 'feishu') return [];
     const cutoff = Date.now() - recentSenderAge;
     this.db.prepare('DELETE FROM recent_senders WHERE bot=? AND seen<?').run(bot, cutoff);
     const observations = this.db.prepare(`
@@ -426,7 +430,7 @@ export class Store {
   }
   configuredGroupIds(bot: string) {
     const row = this.row(bot);
-    return row ? connection.parse(JSON.parse(row.spec)).groups.map(({ chatId }) => chatId) : [];
+    return row ? storedConnection(row.spec).groups.map(({ chatId }) => chatId) : [];
   }
   fillDiscoveryName(bot: string, chatId: string, name: string) {
     this.db
@@ -437,7 +441,7 @@ export class Store {
     return this.atomic(() => {
       const row = this.row(bot);
       if (!row) return;
-      const config = connection.parse(JSON.parse(row.spec));
+      const config = storedConnection(row.spec);
       if (!config.enabled) return;
       if (message.kind === 'dm' && /^PC-[0-9A-F]{18}$/i.test(message.text.trim())) {
         const result = this.db
@@ -518,7 +522,7 @@ export class Store {
       | Pick<BotRow, 'spec' | 'owner'>
       | undefined;
     if (!row) return;
-    const dest = destination(connection.parse(JSON.parse(row.spec)), row.owner, job.message);
+    const dest = destination(storedConnection(row.spec), row.owner, job.message);
     if (dest?.scope !== job.scope || identity(dest.route) !== identity(job.route)) return;
     if (
       job.route.kind === 'agent' &&

@@ -60,6 +60,7 @@ function normalizeConnectionFields(value: Connection): Connection {
     channel: value.channel,
     name: value.name.trim(),
     enabled: value.enabled,
+    receiveAttachments: value.receiveAttachments ?? true,
     progressEnabled: value.progressEnabled,
     answerPlacement: value.answerPlacement,
     progressDetail: value.progressDetail,
@@ -70,7 +71,6 @@ function normalizeConnectionFields(value: Connection): Connection {
           receiptEmoji: value.receiptEmoji,
           removeStartReceipt: value.removeStartReceipt,
           completionReaction: value.completionReaction,
-          feishuAttachments: value.feishuAttachments ?? true,
           feishuPrivateAccess: value.feishuPrivateAccess,
         }
       : {}),

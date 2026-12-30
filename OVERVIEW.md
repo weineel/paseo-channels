@@ -4,9 +4,9 @@ Connect Feishu, DingTalk, Discord, or Telegram bots to Paseo for instant messagi
 
 New and copied connection drafts can create bots from the connection form. Feishu supports QR authorization and fills the App ID and App Secret after confirmation. Telegram links to BotFather. DingTalk and Discord provide their official creation links and require manual credential entry.
 
-### Feishu images and files
+### Images and files
 
-Feishu connections accept images and files by default, including after an upgrade. Turn this off in connection settings. Users can include images with a question or reply directly to a file. In a topic, the agent can fetch files from the first post when needed. Each request allows up to 10 attachments, 20 MiB each and 50 MiB total. Files may remain on the Paseo host and their contents may be sent to your model provider.
+All four channels accept images and files with a message. Attachment handling is enabled by default for each connection. Upgrades preserve an explicit opt-out. Mention the bot in the message or album caption when sending to a group. Feishu also supports files in directly quoted messages and can fetch attachments from the first post of a topic on demand. Each request allows up to 10 attachments, 20 MiB each and 50 MiB total. Lower platform limits apply. Files may remain on the Paseo host and their contents may be sent to your model provider.
 
 ### Progress and replies
 
@@ -20,4 +20,4 @@ Use Paseo 0.19.3 or later. In **Settings → Plugins → Paseo Channels** or the
 
 The plugin runs on your Paseo daemon. It keeps bot credentials, routes, conversation bindings, and queued messages in a local SQLite database restricted to the daemon user by filesystem permissions. Credentials are stored without application-level encryption and are sent to the corresponding messaging platform for authentication. The plugin uses the local Paseo API to look up agents, workspaces, projects and providers, and to dispatch authorized messages. With Feishu history enabled and the required app permissions, the plugin can add messages from the originating direct chat, group, or topic to the agent conversation. On-demand history reads follow Paseo's tool approval settings. Prompt and history content may be sent to your configured agent provider. Replies go back to the originating messaging platform. A configured project route can create a Git worktree.
 
-Feishu has been verified with two live bots, including private chats, group mentions, topic replies, and conversation continuity after a daemon restart. DingTalk, Discord, and Telegram have automated protocol and routing coverage. Live account messaging for those three is awaiting verification.
+Feishu has been verified with two live bots, including private chats, group mentions, topic replies, and conversation continuity after a daemon restart. DingTalk, Discord, and Telegram have automated protocol and routing coverage. Live account messaging for those three and attachment downloads on all four channels still need verification.

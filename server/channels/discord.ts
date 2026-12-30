@@ -1,7 +1,9 @@
 import { loadSdk } from './sdk.ts';
 import type { Client, InteractionReplyOptions } from 'discord.js';
 import type { ChannelAdapter, Incoming } from '../../shared/channel.ts';
-import { trustedAvatarUrl } from './avatar.ts';
+import { ActionError } from '../errors.ts';
+import { attachmentType, fetchAttachment } from './attachment-download.ts';
+import { trustedMediaUrl } from './avatar.ts';
 import { credential, diagnosticCodes, replyBatch, replyKey, textChunks } from './common.ts';
 
 const progressButtonPrefix = 'paseo:progress:';
@@ -12,18 +14,23 @@ interface MessageCreate {
   guild_id?: string;
   webhook_id?: string;
   content: string;
+  attachments?: { id: string; url: string; filename: string; content_type?: string }[];
   author: { id: string; bot?: boolean; username: string };
   mentions: { id: string }[];
 }
 
 export function discordMessage(data: MessageCreate, botId: string): Incoming | null {
-  if (data.author.bot || data.author.id === botId || data.webhook_id || !data.content) return null;
+  if (data.author.bot || data.author.id === botId || data.webhook_id) return null;
   const mentioned = data.mentions.some((user) => user.id === botId);
   if (data.guild_id && !mentioned) return null;
-  const text = data.content
+  const attachments = data.attachments?.map(file => ({
+    type: attachmentType(file.content_type, file.filename),
+    key: file.id, name: file.filename, url: file.url,
+  }));
+  const text = (data.content ?? '')
     .replace(/<@!?(\d+)>/g, (mention, id) => (id === botId ? '' : mention))
     .trim();
-  if (!text) return null;
+  if (!text && !attachments?.length) return null;
   return {
     id: data.id,
     chatId: data.channel_id,
@@ -31,6 +38,7 @@ export function discordMessage(data: MessageCreate, botId: string): Incoming | n
     kind: data.guild_id ? 'group' : 'dm',
     mentioned,
     text,
+    ...(attachments?.length && { attachments }),
     chatName: data.guild_id ? undefined : data.author.username,
   };
 }
@@ -67,6 +75,7 @@ export const discord: ChannelAdapter = {
     const token = credential(credentials, 'token');
     let client: Client | undefined;
     let readyUser: Client['user'] | undefined;
+    const controller = new AbortController();
     let stopped = false;
     let botId: string | undefined;
     return {
@@ -165,14 +174,34 @@ export const discord: ChannelAdapter = {
         }
       },
       async stop() {
+        controller.abort();
         stopped = true;
         await client?.destroy();
+      },
+      async downloadAttachment(id, file) {
+        const { signal } = controller;
+        const original = trustedMediaUrl(file.url, ['cdn.discordapp.com']);
+        if (!original) throw new ActionError('附件下载地址无效。');
+        const url = new URL(original);
+        const path = /^\/attachments\/(\d+)\/(\d+)\//.exec(url.pathname);
+        if (!path || path[2] !== file.key || !/^\d+$/.test(id)) throw new ActionError('附件标识无效。');
+        if (parseInt(url.searchParams.get('ex') ?? '', 16) * 1000 <= Date.now() + 5000) {
+          const response = await fetch('https://discord.com/api/v10/channels/' + path[1] + '/messages/' + id, {
+            headers: { authorization: 'Bot ' + token }, redirect: 'error',
+            signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+          });
+          if (!response.ok) throw new ActionError('无法刷新 Discord 附件，请重新发送。');
+          const message = await response.json() as MessageCreate;
+          const fresh = message.attachments?.find(item => item.id === file.key);
+          return fetchAttachment(fetch, trustedMediaUrl(fresh?.url, ['cdn.discordapp.com']), file, signal);
+        }
+        return fetchAttachment(fetch, url.href, file, signal);
       },
       async avatar() {
         const user = client?.user ?? readyUser;
         if (stopped || !user || user.id !== botId) return;
         const avatar = user.avatarURL?.({ extension: 'png', forceStatic: true, size: 64 });
-        return avatar === null ? null : trustedAvatarUrl(avatar, ['cdn.discordapp.com']);
+        return avatar === null ? null : trustedMediaUrl(avatar, ['cdn.discordapp.com']);
       },
       async typing(message) {
         if (!client || stopped) return;

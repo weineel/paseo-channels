@@ -1117,6 +1117,8 @@ test('进度设置按连接回读，关闭后隐藏从属项并保留钉钉模�
     await button('新建连接').click();
     await field('渠道').selectOption('dingtalk');
     await field('连接名称').fill('钉钉模板测试');
+    await expect(field('接收图片和文件')).toBeChecked();
+    await field('接收图片和文件').uncheck();
     await field('启用连接').uncheck();
     await field('进度卡片模板 ID').fill(' card-example ');
     await chooseFromPicker(page, '最终答复位置', '另发一条回复');
@@ -1130,6 +1132,7 @@ test('进度设置按连接回读，关闭后隐藏从属项并保留钉钉模�
     }
     await button('保存连接').click();
     await expect(page.getByRole('heading', { name: '钉钉模板测试', exact: true })).toBeVisible();
+    await expect(field('接收图片和文件')).not.toBeChecked();
     await expect(button('生成配对码')).toBeDisabled();
     await expect(field('更新进度消息')).not.toBeChecked();
     await expect(field('最终答复位置')).toHaveCount(0);

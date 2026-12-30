@@ -83,7 +83,7 @@ function copyConnection(source: Connection, name: string): Connection {
     receiptEmoji: source.receiptEmoji,
     removeStartReceipt: source.removeStartReceipt,
     completionReaction: source.completionReaction,
-    feishuAttachments: source.feishuAttachments,
+    receiveAttachments: source.receiveAttachments,
   };
 }
 
@@ -469,14 +469,12 @@ function ConnectionEditor({
             value={draft.enabled}
             onValueChange={(enabled) => setDraft({ ...draft, enabled })}
           />
-          {draft.channel === 'feishu' && (
-            <SettingsSwitch
-              label={t('feishuAttachments')}
-              hint={t('feishuAttachmentsHint')}
-              value={draft.feishuAttachments ?? true}
-              onValueChange={(feishuAttachments) => setDraft({ ...draft, feishuAttachments })}
-            />
-          )}
+          <SettingsSwitch
+            label={t('receiveAttachments')}
+            hint={t('receiveAttachmentsHint')}
+            value={draft.receiveAttachments ?? true}
+            onValueChange={(receiveAttachments) => setDraft({ ...draft, receiveAttachments })}
+          />
           {current?.status === 'online' && current.dispatchBlocked && (
             <SettingsRow label={t('dispatchBlocked')} error={t('dispatchBlockedHint', { channel: t(current.channel) })} />
           )}
